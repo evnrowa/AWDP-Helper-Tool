@@ -1,0 +1,179 @@
+plugins {
+    id 'java'
+    id 'application'
+}
+
+import org.gradle.jvm.application.tasks.CreateStartScripts
+import org.gradle.api.tasks.AbstractCopyTask
+
+group = 'org.awdp'
+version = '1.0.0'
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+}
+
+application {
+    mainClass = 'org.awdp.helper.GuiMain'
+}
+
+repositories {
+    mavenCentral()
+}
+
+configurations {
+    // Ghidra jars live in the bundled distribution directory and must NOT be
+    // packaged into the fat jar. We keep them here for compilation/dev runs.
+    ghidraLibs
+    compileOnly {
+        extendsFrom ghidraLibs
+    }
+    testCompileOnly {
+        extendsFrom ghidraLibs
+    }
+}
+
+dependencies {
+    // Compile against the local Ghidra distribution, but do not ship it inside the jar.
+    ghidraLibs fileTree(dir: 'ghidra', include: ['**/*.jar'])
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}
+
+tasks.withType(AbstractCopyTask).configureEach {
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+}
+
+tasks.withType(Tar).configureEach {
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+}
+
+tasks.withType(Zip).configureEach {
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+}
+
+tasks.register('runGui', JavaExec) {
+    group = 'application'
+    description = 'Run the Swing GUI entry point'
+    classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
+    mainClass = 'org.awdp.helper.GuiMainApp'
+}
+
+tasks.register('runPatchDebug', JavaExec) {
+    group = 'application'
+    description = 'Run patch planning debug harness (prints idxLiveRegister selection)'
+    classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
+    mainClass = 'org.awdp.helper.PatchDebugRunner'
+}
+
+// Extra start scripts for the GUI entry point, so the release zip can be run without Gradle.
+tasks.register('guiStartScripts', CreateStartScripts) {
+    group = 'application'
+    description = 'Generate start scripts for the Swing GUI entry point'
+    mainClass = 'org.awdp.helper.GuiMain'
+    applicationName = 'awdp-helper-tool-gui'
+    outputDir = file("$buildDir/gui-start-scripts")
+    classpath = tasks.named('startScripts').get().classpath
+}
+
+// Fat executable jar (bundles runtime deps, but excludes the local Ghidra distribution).
+tasks.register('fatJar', Jar) {
+    group = 'build'
+    description = 'Build a fat executable jar (no bundled Ghidra distribution)'
+    archiveFileName.set('awdp-helper-tool-all.jar')
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    manifest {
+        attributes('Main-Class': application.mainClass.get())
+    }
+
+    // App classes/resources.
+    from(sourceSets.main.output)
+
+    // Third-party runtime deps.
+    from({
+        configurations.runtimeClasspath
+                .filter { it.exists() }
+                .collect { it.isDirectory() ? it : zipTree(it) }
+    }) {
+        // Drop signature files that commonly break fat jars.
+        exclude 'META-INF/*.SF'
+        exclude 'META-INF/*.DSA'
+        exclude 'META-INF/*.RSA'
+    }
+}
+
+def ghidraRequiredVersion = (findProperty('ghidraVersion') ?: 'latest').toString().trim()
+
+tasks.register('writeGhidraVersion') {
+    group = 'distribution'
+    description = 'Write ghidra-version.txt for the distributable package'
+    def outFile = file("$buildDir/generated/ghidra-version.txt")
+    outputs.file(outFile)
+    doLast {
+        outFile.parentFile.mkdirs()
+        outFile.text = (ghidraRequiredVersion.isBlank() ? 'latest' : ghidraRequiredVersion) + '\n'
+    }
+}
+
+// Build a final distributable directory layout (NO bundled Ghidra):
+//   build/dist/AWDP-Helper-Tool/
+//     bin/awdp-helper-tool.(sh|bat)
+//     lib/awdp-helper-tool-all.jar
+//     ghidra-version.txt
+//     README.md
+tasks.register('dist', Sync) {
+    group = 'distribution'
+    description = 'Assemble distributable directory (Ghidra auto-download on first run)'
+    dependsOn tasks.named('fatJar')
+    dependsOn tasks.named('writeGhidraVersion')
+
+    def outDir = file("$buildDir/dist/AWDP-Helper-Tool")
+    into(outDir)
+    doFirst { delete outDir }
+
+    from('bin/awdp-helper-tool.sh') {
+        into('bin')
+    }
+    from('bin/awdp-helper-tool.bat') {
+        into('bin')
+    }
+
+    from(tasks.named('fatJar')) {
+        into('lib')
+        rename { 'awdp-helper-tool-all.jar' }
+    }
+
+    from('README.md') {
+        into('.')
+    }
+
+    from(tasks.named('writeGhidraVersion')) {
+        into('.')
+    }
+
+    doLast {
+        def sh = new File(outDir, 'bin/awdp-helper-tool.sh')
+        if (sh.exists()) {
+            sh.setExecutable(true, false)
+        }
+    }
+}
+
+tasks.register('releaseZip', Zip) {
+    group = 'distribution'
+    description = 'Zip the distributable directory (no bundled Ghidra)'
+    dependsOn tasks.named('dist')
+    archiveBaseName.set('AWDP-Helper-Tool')
+    archiveVersion.set(project.version.toString())
+    destinationDirectory.set(file("$buildDir/distributions"))
+    from("$buildDir/dist/AWDP-Helper-Tool") {
+        into("AWDP-Helper-Tool-${project.version}")
+    }
+}
+
+tasks.named('build') {
+    dependsOn tasks.named('fatJar')
+}
