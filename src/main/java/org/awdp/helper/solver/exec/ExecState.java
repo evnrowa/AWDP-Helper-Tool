@@ -7,6 +7,8 @@ import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.Map;
 
+import org.awdp.helper.NullWriteKind;
+
 final class ExecState {
     final Map<Varnode, SimValue> vars = new IdentityHashMap<>();
     final Map<Integer, SimValue> paramValues = new HashMap<>();
@@ -20,7 +22,7 @@ final class ExecState {
     int remainingInput;
     long intInputValue;
     long lenValue;
-    org.awdp.helper.NullWriteKind nullWriteKind;
+    NullWriteKind nullWriteKind;
     int steps;
     int branches;
     boolean oobHit;
@@ -30,11 +32,13 @@ final class ExecState {
     ExecState(MemoryModel memory, int inputLimit) {
         this.memory = memory;
         this.remainingInput = inputLimit;
+        this.nullWriteKind = NullWriteKind.NONE;
     }
 
     ExecState copy() {
         ExecState next = new ExecState(this.memory, this.remainingInput);
         next.vars.putAll(this.vars);
+        next.paramValues.putAll(this.paramValues);
         next.stackMem.putAll(this.stackMem);
         next.globalMem.putAll(this.globalMem);
         next.steps = this.steps;
