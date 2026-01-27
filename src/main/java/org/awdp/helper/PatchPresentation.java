@@ -15,7 +15,7 @@ final class PatchPresentation {
         if (plan == null) {
             return "no patch plan";
         }
-        if (plan.kind == PatchPlan.Kind.PRINTF_FORCE_STRING) {
+        if (plan.kind == PatchPlan.Kind.PRINTF_FORCE_STRING || plan.kind == PatchPlan.Kind.PRINTF_REWRITE_PERCENT_S) {
             return "printf(\"%s\", buf)";
         }
         if (plan.kind == PatchPlan.Kind.READ_CLAMP_IMM) {
@@ -30,6 +30,19 @@ final class PatchPresentation {
         if (plan.kind == PatchPlan.Kind.SCANF_WIDTH_LIMIT) {
             int width = Math.max(1, plan.bufSize - 1);
             return "scanf(\"%" + width + "s\", buf) (width-limited)";
+        }
+        if (plan.kind == PatchPlan.Kind.MEMCPY_CLAMP_IMM) {
+            return "memcpy(dst, src, " + plan.bufSize + ") (imm-clamped)";
+        }
+        if (plan.kind == PatchPlan.Kind.MEMCPY_CLAMP_LEN) {
+            return "memcpy(dst, src, min(len, " + plan.bufSize + ")) (clamped)";
+        }
+        if (plan.kind == PatchPlan.Kind.STRCPY_CLAMP_REPMOVSB) {
+            int maxCopy = Math.max(0, plan.bufSize - 1);
+            return "strcpy(dst, src) (clamped to " + maxCopy + "+NUL)";
+        }
+        if (plan.mode == null) {
+            return plan.kind != null ? plan.kind.name() : "unknown patch";
         }
         String base = storage != null ? storage.formatBase() : "unknown";
         switch (plan.mode) {
@@ -52,15 +65,21 @@ final class PatchPresentation {
         if (plan == null) {
             return "";
         }
-        if (plan.kind == PatchPlan.Kind.PRINTF_FORCE_STRING) {
-            return "Format source: non-literal";
+        if (plan.kind == PatchPlan.Kind.PRINTF_FORCE_STRING || plan.kind == PatchPlan.Kind.PRINTF_REWRITE_PERCENT_S) {
+            return "Format source: non-constant pointer";
         }
         if (plan.kind == PatchPlan.Kind.READ_CLAMP_IMM ||
                 plan.kind == PatchPlan.Kind.GETS_TO_READ ||
                 plan.kind == PatchPlan.Kind.SCANF_S_TO_READ ||
-                plan.kind == PatchPlan.Kind.SCANF_WIDTH_LIMIT) {
+                plan.kind == PatchPlan.Kind.SCANF_WIDTH_LIMIT ||
+                plan.kind == PatchPlan.Kind.MEMCPY_CLAMP_IMM ||
+                plan.kind == PatchPlan.Kind.MEMCPY_CLAMP_LEN ||
+                plan.kind == PatchPlan.Kind.STRCPY_CLAMP_REPMOVSB) {
             String loc = plan.bufLocation != null ? plan.bufLocation : "UNKNOWN";
             return "Buffer: " + loc + " (size=" + plan.bufSize + ")";
+        }
+        if (plan.mode == null) {
+            return "";
         }
         switch (plan.mode) {
             case BY_GLOBAL_PTR:

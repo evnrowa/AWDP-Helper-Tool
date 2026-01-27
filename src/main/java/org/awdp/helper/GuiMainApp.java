@@ -290,7 +290,8 @@ public class GuiMainApp extends JFrame {
                 try {
                     AnalysisRunner.Result result = get();
                     statusLabel.setText("Analysis complete.");
-                    ReportDialog dialog = new ReportDialog(GuiMainApp.this, file, result);
+                    boolean enableExplainUI = Boolean.getBoolean("awdp.debug.explain");
+                    ReportDialog dialog = new ReportDialog(GuiMainApp.this, file, result, enableExplainUI);
                     dialog.setVisible(true);
                 } catch (Exception e) {
                     statusLabel.setText("Analysis failed.");

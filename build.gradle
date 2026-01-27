@@ -10,8 +10,11 @@ group = 'org.awdp'
 version = '1.0.0'
 
 java {
-    sourceCompatibility = JavaVersion.VERSION_17
-    targetCompatibility = JavaVersion.VERSION_17
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+    sourceCompatibility = JavaVersion.VERSION_21
+    targetCompatibility = JavaVersion.VERSION_21
 }
 
 application {
@@ -60,6 +63,264 @@ tasks.register('runGui', JavaExec) {
     description = 'Run the Swing GUI entry point'
     classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
     mainClass = 'org.awdp.helper.GuiMainApp'
+    // Forward -Ddangling.patch.debug=true from Gradle JVM to the app JVM.
+    systemProperty 'dangling.patch.debug', System.getProperty('dangling.patch.debug', 'false')
+    // Debug-only: enable Explain UI (P3.6). Default is false.
+    systemProperty 'awdp.debug.explain', System.getProperty('awdp.debug.explain', 'false')
+    // Mark dev runs so the UI can render an obvious proof string.
+    systemProperty 'awdp.dev', 'true'
+}
+
+tasks.register('verifyGuiClasspath') {
+    group = 'verification'
+    description = 'Print and verify the exact classpath used by all run* entry tasks (proof against jar/dist/toupload/snapshot mixups)'
+    dependsOn tasks.named('classes')
+    doLast {
+        def jarContainsPrefix = { File jarFile, String prefix ->
+            if (!jarFile.exists() || !jarFile.name.endsWith('.jar')) {
+                return false
+            }
+            def zf = new java.util.zip.ZipFile(jarFile)
+            try {
+                def e = zf.entries()
+                while (e.hasMoreElements()) {
+                    def name = e.nextElement().name
+                    if (name.startsWith(prefix)) {
+                        return true
+                    }
+                }
+                return false
+            } finally {
+                zf.close()
+            }
+        }
+
+        def helperPkgPath = 'org/awdp/helper/'
+        def classesDir = file("$buildDir/classes/java/main")
+
+        def runTasksToCheck = tasks.withType(JavaExec)
+            .matching { it.name.startsWith('run') }
+            .findAll { t -> gradle.taskGraph.hasTask(t) }
+
+        runTasksToCheck.each { JavaExec execTask ->
+                    def cpFiles = execTask.classpath.files.toList()
+
+                    println "[verifyGuiClasspath] task=:${execTask.name} mainClass=" + execTask.mainClass.getOrNull()
+                    println "[verifyGuiClasspath] task=:${execTask.name} classpath entries=" + cpFiles.size()
+                    cpFiles.eachWithIndex { f, i ->
+                        println "[verifyGuiClasspath]   [:${execTask.name}][${i}] ${f}"
+                    }
+
+                    def classesIdx = cpFiles.findIndexOf { it.canonicalFile == classesDir.canonicalFile }
+                    if (classesIdx < 0) {
+                        throw new GradleException(":${execTask.name} classpath does NOT contain ${classesDir}. You are not running compiled classes.")
+                    }
+
+                    def bad = cpFiles.findAll { f ->
+                        def p = f.canonicalPath.replace('\\\\', '/')
+                        return p.contains('/toupload/') ||
+                                p.contains('/snapshot/') ||
+                                p.contains('/build/dist/') ||
+                                p.endsWith('/awdp-helper-tool-all.jar') ||
+                                f.name == 'awdp-helper-tool-all.jar'
+                    }
+                    if (!bad.isEmpty()) {
+                        throw new GradleException(":${execTask.name} classpath unexpectedly contains distribution/jar/toupload/snapshot entries:\n" + bad.join('\n'))
+                    }
+
+                    // Ensure the helper classes come from exactly one root on the classpath.
+                    def helperRoots = [] as Set<File>
+                    cpFiles.each { f ->
+                        if (f.isDirectory()) {
+                            if (new File(f, helperPkgPath).exists()) {
+                                helperRoots.add(f.canonicalFile)
+                            }
+                        } else if (f.name.endsWith('.jar')) {
+                            if (jarContainsPrefix(f, helperPkgPath)) {
+                                helperRoots.add(f.canonicalFile)
+                            }
+                        }
+                    }
+
+                    if (helperRoots.size() > 1) {
+                        throw new GradleException(":${execTask.name} classpath contains multiple roots that provide org.awdp.helper classes (forbidden):\n" + helperRoots.join('\n'))
+                    }
+
+                    // Ensure classes come before any jar produced by this build (defensive).
+                    def producedJarIdx = cpFiles.findIndexOf { f -> f.name == 'awdp-helper-tool-all.jar' }
+                    if (producedJarIdx >= 0 && producedJarIdx < classesIdx) {
+                        throw new GradleException("Produced jar appears before classes in :${execTask.name} classpath (jarIdx=${producedJarIdx}, classesIdx=${classesIdx}).")
+                    }
+            }
+    }
+}
+
+tasks.named('runGui') {
+    dependsOn tasks.named('verifyGuiClasspath')
+}
+
+tasks.register('verifyNoDuplicateClasses') {
+    group = 'verification'
+    description = 'Fail if runtime classpath contains duplicate org.awdp.helper classes (same FQCN from multiple locations)'
+    dependsOn tasks.named('classes')
+    doLast {
+        def classpathFiles = (sourceSets.main.runtimeClasspath + configurations.ghidraLibs)
+                .files
+                .findAll { it.exists() }
+
+        Map<String, File> firstSeen = new LinkedHashMap<>()
+        Map<String, Set<File>> duplicates = new LinkedHashMap<>().withDefault { new LinkedHashSet<File>() }
+
+        def watchedPrefix = 'org/awdp/helper/'
+
+        def recordClass = { String relPath, File origin ->
+            if (!relPath.endsWith('.class')) {
+                return
+            }
+            if (!relPath.replace('\\', '/').startsWith(watchedPrefix)) {
+                return
+            }
+            if (relPath == 'module-info.class' || relPath.endsWith('/module-info.class')) {
+                return
+            }
+            if (relPath.startsWith('META-INF/') || relPath.startsWith('META-INF\\')) {
+                return
+            }
+            if (relPath.startsWith('META-INF/versions/')) {
+                return
+            }
+            def fqcn = relPath.substring(0, relPath.length() - '.class'.length()).replace('/', '.').replace('\\\\', '.')
+            def prev = firstSeen.get(fqcn)
+            if (prev == null) {
+                firstSeen.put(fqcn, origin)
+            } else if (prev.canonicalFile != origin.canonicalFile) {
+                duplicates.get(fqcn).add(prev.canonicalFile)
+                duplicates.get(fqcn).add(origin.canonicalFile)
+            }
+        }
+
+        classpathFiles.each { File f ->
+            if (f.isDirectory()) {
+                def root = f.canonicalFile
+                f.eachFileRecurse { File child ->
+                    if (child.isFile() && child.name.endsWith('.class')) {
+                        def rel = root.toPath().relativize(child.toPath()).toString().replace('\\\\', '/')
+                        recordClass(rel, root)
+                    }
+                }
+            } else if (f.name.endsWith('.jar')) {
+                def jar = f.canonicalFile
+                def zf = new java.util.zip.ZipFile(jar)
+                try {
+                    def e = zf.entries()
+                    while (e.hasMoreElements()) {
+                        def entry = e.nextElement()
+                        if (!entry.isDirectory()) {
+                            recordClass(entry.name, jar)
+                        }
+                    }
+                } finally {
+                    zf.close()
+                }
+            }
+        }
+
+        if (!duplicates.isEmpty()) {
+            def msg = new StringBuilder()
+            msg.append('Duplicate classes detected on runtime classpath (forbidden):\n')
+            duplicates.each { fqcn, origins ->
+                msg.append(' - ').append(fqcn).append('\n')
+                origins.each { o ->
+                    msg.append('    - ').append(o).append('\n')
+                }
+            }
+            throw new GradleException(msg.toString())
+        }
+    }
+}
+
+tasks.register('checkPackageLayout') {
+    group = 'verification'
+    description = 'Fail-fast check: detect src/main/java package declarations that mismatch directory layout (prevents duplicate-class regressions)'
+    doLast {
+        def srcRoot = file('src/main/java')
+        def analysisDir = file('src/main/java/org/awdp/helper/analysis')
+        def helperDir = file('src/main/java/org/awdp/helper')
+
+        def findDeclaredPackage = { File f ->
+            def text = f.getText('UTF-8')
+            def m = (text =~ /(?m)^\s*package\s+([a-zA-Z0-9_.]+)\s*;/)
+            if (m.find()) {
+                return m.group(1)
+            }
+            return null
+        }
+
+        def failures = []
+
+        // Rule 1 (required): files under org/awdp/helper/analysis must NOT declare package org.awdp.helper;
+        if (analysisDir.exists() && analysisDir.isDirectory()) {
+            fileTree(dir: analysisDir, include: ['*.java']).files.each { File f ->
+                def pkg = findDeclaredPackage(f)
+                if (pkg == 'org.awdp.helper') {
+                    failures << "${f}: declares package org.awdp.helper but is located under org/awdp/helper/analysis/"
+                }
+            }
+        }
+
+        // Rule 2 (optional): files directly under org/awdp/helper/ must NOT declare package org.awdp.helper.analysis;
+        if (helperDir.exists() && helperDir.isDirectory()) {
+            fileTree(dir: helperDir, include: ['*.java']).files.each { File f ->
+                def pkg = findDeclaredPackage(f)
+                if (pkg == 'org.awdp.helper.analysis') {
+                    failures << "${f}: declares package org.awdp.helper.analysis but is located under org/awdp/helper/"
+                }
+            }
+        }
+
+        if (!failures.isEmpty()) {
+            def msg = new StringBuilder()
+            msg.append('Package/layout mismatch detected (forbidden):\n')
+            failures.each { msg.append(' - ').append(it).append('\n') }
+            msg.append('\nFix: move the file to the matching directory, or correct its package declaration.\n')
+            throw new GradleException(msg.toString())
+        }
+    }
+}
+
+tasks.named('check') {
+    dependsOn tasks.named('verifyNoDuplicateClasses')
+    dependsOn tasks.named('checkPackageLayout')
+}
+
+tasks.withType(JavaExec).configureEach {
+    if (name.startsWith('run')) {
+        dependsOn tasks.named('verifyGuiClasspath')
+        dependsOn tasks.named('verifyNoDuplicateClasses')
+    }
+
+    // Forward debug-only system properties from Gradle JVM to JavaExec JVM.
+    // Do not hardcode booleans; forward the raw string only when explicitly set.
+    def forwardDebugProp = { String key ->
+        def v = System.getProperty(key)
+        if (v != null) {
+            systemProperty key, v
+        }
+    }
+
+    forwardDebugProp('awdp.debug.invariant')
+    forwardDebugProp('awdp.debug.invariant.demoLegacyWrite')
+
+    forwardDebugProp('awdp.debug.heap.facts')
+    forwardDebugProp('awdp.debug.heap.closure')
+    forwardDebugProp('awdp.debug.heap.findings')
+    forwardDebugProp('awdp.debug.heap.uaf')
+    forwardDebugProp('awdp.debug.heap.layouts')
+    forwardDebugProp('awdp.debug.heap.registry')
+    forwardDebugProp('awdp.debug.heap.callsites')
+    forwardDebugProp('awdp.debug.heap.nonreg')
+
+    forwardDebugProp('awdp.debug.heap.ptrarray.meta')
 }
 
 tasks.register('runPatchDebug', JavaExec) {
@@ -67,6 +328,135 @@ tasks.register('runPatchDebug', JavaExec) {
     description = 'Run patch planning debug harness (prints idxLiveRegister selection)'
     classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
     mainClass = 'org.awdp.helper.PatchDebugRunner'
+
+    // R1/R* acceptance: allow running with no manual args.
+    // Override with: ./gradlew runPatchDebug -Dawdp.patchdebug.bin=/path/to/elf
+    def defaultElf = file('testfile/heap')
+    def elfPath = System.getProperty('awdp.patchdebug.bin', defaultElf.absolutePath)
+    args elfPath
+}
+
+tasks.register('runLenHarness', JavaExec) {
+    group = 'verification'
+    description = 'Run LenUserControlRegressionHarness (set -Dawdp.harness.bin/-Dawdp.harness.fn)'
+    classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
+    mainClass = 'org.awdp.helper.LenUserControlRegressionHarness'
+
+    // Forward harness/len debug properties from the Gradle JVM to the harness JVM.
+    systemProperty 'awdp.harness.bin', System.getProperty('awdp.harness.bin', '')
+    systemProperty 'awdp.harness.fn', System.getProperty('awdp.harness.fn', '')
+    systemProperty 'awdp.harness.call', System.getProperty('awdp.harness.call', '')
+    systemProperty 'awdp.harness.expectMaxLen', System.getProperty('awdp.harness.expectMaxLen', '')
+    systemProperty 'awdp.len.debug', System.getProperty('awdp.len.debug', 'false')
+}
+
+tasks.register('runMemcpyPatchHarness', JavaExec) {
+    group = 'verification'
+    description = 'Run MemcpyPatchRegressionHarness (set -Dawdp.harness.bin/-Dawdp.harness.call; optionally -Dawdp.harness.expectClamp / -Dawdp.harness.skipPatchPlan / -Dawdp.harness.expectOverflow)'
+    classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
+    mainClass = 'org.awdp.helper.MemcpyPatchRegressionHarness'
+
+    systemProperty 'awdp.harness.bin', System.getProperty('awdp.harness.bin', '')
+    systemProperty 'awdp.harness.call', System.getProperty('awdp.harness.call', '')
+    systemProperty 'awdp.harness.expectClamp', System.getProperty('awdp.harness.expectClamp', '')
+    systemProperty 'awdp.harness.expectLenUserControlled', System.getProperty('awdp.harness.expectLenUserControlled', '')
+    systemProperty 'awdp.harness.expectOverflow', System.getProperty('awdp.harness.expectOverflow', '')
+    systemProperty 'awdp.harness.skipPatchPlan', System.getProperty('awdp.harness.skipPatchPlan', 'false')
+    systemProperty 'awdp.len.debug', System.getProperty('awdp.len.debug', 'false')
+    systemProperty 'awdp.patch.debug', System.getProperty('awdp.patch.debug', 'false')
+}
+
+tasks.register('runScanfPatchHarness', JavaExec) {
+    group = 'verification'
+    description = 'Run ScanfPatchRegressionHarness (set -Dawdp.harness.bin/-Dawdp.harness.expectBufSize)'
+    classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
+    mainClass = 'org.awdp.helper.ScanfPatchRegressionHarness'
+
+    systemProperty 'awdp.harness.bin', System.getProperty('awdp.harness.bin', '')
+    systemProperty 'awdp.harness.expectBufSize', System.getProperty('awdp.harness.expectBufSize', '')
+    systemProperty 'awdp.patch.debug', System.getProperty('awdp.patch.debug', 'false')
+}
+
+tasks.register('runArenaDoctor', JavaExec) {
+    group = 'application'
+    description = 'Inspect .eh_frame patch arena header/entries (read-only)'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'org.awdp.helper.ArenaDoctor'
+    // Forward arena debug flag.
+    systemProperty 'awdp.arena.debug', System.getProperty('awdp.arena.debug', 'false')
+
+    // R1/R* acceptance: allow running with no manual args.
+    // Override with: ./gradlew runArenaDoctor -Dawdp.arena.bin=/path/to/elf
+    def defaultElf = file('testfile/server_768')
+    def elfPath = System.getProperty('awdp.arena.bin', defaultElf.absolutePath)
+    args elfPath
+}
+
+tasks.register('runDanglingSmokeHarness', JavaExec) {
+    group = 'verification'
+    description = 'Run DanglingSmokeHarness: P4 smoke test for enhanced dangling pointer nullification (stride + storage + eligibility)'
+    classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
+    mainClass = 'org.awdp.helper.DanglingSmokeHarness'
+    
+    // P4: Enhanced analysis components do not need external binaries for unit-level smoke tests
+    // (they test FACT/DECISION layer logic directly)
+}
+
+tasks.register('runHeapRegistrySmokeHarness', JavaExec) {
+    group = 'verification'
+    description = 'Run HeapRegistrySmokeHarness: Step0/Step1 heap entry + HeapRegistry detection (static/dynamic/wrapper)'
+    classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
+    mainClass = 'org.awdp.helper.HeapRegistrySmokeHarness'
+}
+
+tasks.register('runHeapUnderflowWrapperSmokeHarness', JavaExec) {
+    group = 'verification'
+    description = 'Run HeapUnderflowWrapperSmokeHarness: wrapper len-guard underflow detection'
+    classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
+    mainClass = 'org.awdp.helper.HeapUnderflowWrapperSmokeHarness'
+}
+
+tasks.register('runHeapObnWrapperSmokeHarness', JavaExec) {
+    group = 'verification'
+    description = 'Run HeapObnWrapperSmokeHarness: off-by-null wrapper detection with complex control flow'
+    classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
+    mainClass = 'org.awdp.helper.HeapObnWrapperSmokeHarness'
+}
+
+tasks.register('runPatchIrRouteSmokeHarness', JavaExec) {
+    group = 'verification'
+    description = 'Run PatchIrRouteSmokeHarness: Patch IR routing (arch detect) smoke test'
+    classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
+    mainClass = 'org.awdp.helper.PatchIrRouteSmokeHarness'
+}
+
+tasks.register('runPatchIrMemcpySmokeHarness', JavaExec) {
+    group = 'verification'
+    description = 'Run PatchIrMemcpyClampLenSmokeHarness: Patch IR MEMCPY_CLAMP_LEN apply smoke test'
+    classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
+    mainClass = 'org.awdp.helper.PatchIrMemcpyClampLenSmokeHarness'
+}
+
+tasks.register('runHeapDebug', JavaExec) {
+    group = 'verification'
+    description = 'Run HeapDebugRunner on an ELF and print heap entry/findings summary (stderr)'
+    classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
+    mainClass = 'org.awdp.helper.HeapDebugRunner'
+    systemProperty 'awdp.analysis.mode', System.getProperty('awdp.analysis.mode', 'light')
+    systemProperty 'awdp.full.solve', System.getProperty('awdp.full.solve', 'false')
+    systemProperty 'awdp.exec.debug', System.getProperty('awdp.exec.debug', 'false')
+
+    // Allow running with no manual args.
+    // Override with: ./gradlew runHeapDebug --args='/path/to/elf'
+    def defaultElf = file('testfile/easyheap')
+    args defaultElf.absolutePath
+}
+
+tasks.register('runAllHeapHolesHarness', JavaExec) {
+    group = 'verification'
+    description = 'Run AllHeapHolesHarness: compile all_heap_holes samples and verify expected heap findings'
+    classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
+    mainClass = 'org.awdp.helper.AllHeapHolesHarness'
 }
 
 // Extra start scripts for the GUI entry point, so the release zip can be run without Gradle.

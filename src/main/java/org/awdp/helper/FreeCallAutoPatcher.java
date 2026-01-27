@@ -34,11 +34,10 @@ import java.nio.file.StandardOpenOption;
  * - only ELF64 little-endian x86-64 is supported
  * - .eh_frame must exist and contain enough verified zero-padding after the final record
  * - the jmp/call rel32 ranges must be in-range
- * - the slot index must be in a physical 64-bit register and scale must be 1/2/4/8
+ * - the slot index must be in a physical 64-bit register
  */
 public final class FreeCallAutoPatcher {
     private static final int MAX_BACKWARD_INSNS = Integer.parseInt(System.getProperty("dangling.patch.window", "20"));
-    private static final int EH_FRAME_INJECT_OFF = Integer.parseInt(System.getProperty("dangling.patch.ehframe.injectOff", "0"));
 
     /**
      * Attempts to build a PatchPlan for a given free() call site and resolved storage.
@@ -46,6 +45,237 @@ public final class FreeCallAutoPatcher {
      */
     public PatchPlan buildPatchPlan(Program program, File originalElf, FreeCallLocator.FreeCallSite site, StorageLocation storage) {
         return buildPatchAttempt(program, originalElf, site, storage).plan;
+    }
+    static ArenaCostEstimate estimateArenaBytes(File currentElf,
+                                               ElfBinary elf,
+                                               ElfBinary.Section ehFrame,
+                                               EhFramePatchArena.ArenaBounds bounds,
+                                               PatchPlan plan) {
+        if (currentElf == null || elf == null || ehFrame == null || plan == null) {
+            return null;
+        }
+        // Only arena-consuming plans.
+        if (plan.kind == PatchPlan.Kind.READ_CLAMP_IMM) {
+            return new ArenaCostEstimate(0, 0, 0, 0, 0, true, true, true, 0, 0);
+        }
+        // Special-case: merged GLOBAL_PTR clear-after-free plans are applied as a single arena entry
+        // containing multiple independent stubs (one per original candidate).
+        if (plan.kind == PatchPlan.Kind.FREE_SLOT_CLEAR && plan.mode == PatchPlan.StoreClearMode.BY_GLOBAL_PTR && plan.clearWidthBytes == 8) {
+            int payloadSize;
+            try {
+                payloadSize = dryRunMergedGlobalPtrPayloadSize(plan);
+            } catch (Exception ex) {
+                return null;
+            }
+            if (payloadSize <= 0) {
+                return null;
+            }
+            return estimateSingleEntryArenaBytes(currentElf, ehFrame, bounds, payloadSize);
+        }
+
+        int bodySize;
+        try {
+            bodySize = dryRunShellcodeSize(plan);
+        } catch (Exception ex) {
+            return null;
+        }
+        if (bodySize <= 0) {
+            return null;
+        }
+        long instanceId = PatchChainManager.patchInstanceId(plan);
+        return PatchChainManager.estimateChainedArenaBytes(currentElf, elf, ehFrame, bounds,
+                plan.hookElfVaddr, plan.resumeElfVaddr, instanceId, bodySize);
+    }
+
+    private static ArenaCostEstimate estimateSingleEntryArenaBytes(File currentElf,
+                                                                   ElfBinary.Section ehFrame,
+                                                                   EhFramePatchArena.ArenaBounds bounds,
+                                                                   int payloadSize) {
+        if (currentElf == null || ehFrame == null || payloadSize <= 0) {
+            return null;
+        }
+        try (FileChannel ch = FileChannel.open(currentElf.toPath(), StandardOpenOption.READ)) {
+            EhFramePatchArena.ArenaInspection ins = EhFramePatchArena.inspect(ch, ehFrame, bounds);
+            if (ins.corrupt) {
+                return null;
+            }
+            int start = ins.headerPresent ? ins.patchSize : 8;
+            int entryOff = (start + 15) & ~15;
+            int alignWaste = Math.max(0, entryOff - start);
+            long endL = (long) entryOff + 16L + (long) payloadSize;
+            if (endL > Integer.MAX_VALUE) {
+                return null;
+            }
+            int end = (int) endL;
+            int total = end - start;
+            // Represent this as "bodyBytes" (single entry) with no dispatcher/node.
+            return new ArenaCostEstimate(total, 0, total, 0, alignWaste,
+                    true, false, true, start, end);
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
+    private static int dryRunMergedGlobalPtrPayloadSize(PatchPlan plan) throws IOException {
+        if (plan == null) {
+            throw new IOException("missing plan");
+        }
+        // Merged plan uses multiple independent "global ptr" stubs inside a single entry.
+        PatchPlan[] cands = plan.mergedCandidates;
+        int n = (cands != null && cands.length > 0) ? cands.length : 1;
+        int stubLen = X64Shellcode.buildGlobalPtr(0, 0, 0, 0).length;
+        return stubLen * n;
+    }
+    private static int dryRunShellcodeSize(PatchPlan plan) throws IOException {
+        if (plan == null) {
+            throw new IOException("missing plan");
+        }
+        long shellVaddr = 0;
+        long freeVaddr = plan.freeElfVaddr;
+        if (plan.mode == PatchPlan.StoreClearMode.BY_BASE_OFFSET) {
+            if (plan.storeBaseRegister == null) {
+                throw new IOException("missing storeBaseRegister");
+            }
+            int storeBaseNum = X64.regNumber(plan.storeBaseRegister.getName());
+            if (storeBaseNum < 0 || storeBaseNum == X64.RSP) {
+                throw new IOException("unsupported storeBaseRegister");
+            }
+            if (storeBaseNum == X64Shellcode.SCRATCH_R11) {
+                throw new IOException("storeBaseRegister conflicts with r11 scratch");
+            }
+            return X64Shellcode.buildBaseOffsetChained(shellVaddr, freeVaddr, storeBaseNum, plan.storeSymbolElfVaddr).length;
+        }
+        if (plan.mode == PatchPlan.StoreClearMode.BY_GLOBAL_PTR) {
+            if (plan.clearWidthBytes != 8) {
+                throw new IOException("unsupported clearWidthBytes");
+            }
+            // Non-chained stub (single entry) is used for budgeting/merge optimization.
+            return X64Shellcode.buildGlobalPtr(shellVaddr, freeVaddr, plan.resumeElfVaddr, plan.globalPtrElfVaddr).length;
+        }
+        if (plan.mode == PatchPlan.StoreClearMode.BY_STACK_INDEX) {
+            if (plan.idxWidthBits != 32) {
+                throw new IOException("unsupported idxWidthBits");
+            }
+            return X64Shellcode.buildStackIndexChained(shellVaddr, freeVaddr, plan.rbpDisp, plan.scale, plan.baseSymbolElfVaddr).length;
+        }
+
+        if (plan.idxLiveRegister == null) {
+            throw new IOException("missing idxLiveRegister");
+        }
+        int idxRegNum = X64.regNumber(plan.idxLiveRegister.getName());
+        if (idxRegNum < 0 || idxRegNum == X64.RSP) {
+            throw new IOException("unsupported idxLiveRegister");
+        }
+        ScratchChoice scratch = X64Shellcode.chooseScratchForIndex(idxRegNum);
+        if (!scratch.ok) {
+            throw new IOException("cannot select scratch register");
+        }
+        return X64Shellcode.buildIndexChained(shellVaddr, freeVaddr, plan.globalBaseAddress,
+                idxRegNum, plan.scale, scratch.regNum).length;
+    }
+
+    // ---- UI/debug preview helpers (package-private) ----
+
+    static int previewChainedBodySizeBytes(PatchPlan plan) throws IOException {
+        if (plan == null) {
+            throw new IOException("missing plan");
+        }
+        if (plan.kind != PatchPlan.Kind.FREE_SLOT_CLEAR) {
+            throw new IOException("unsupported kind for chained preview");
+        }
+        if (plan.mode == PatchPlan.StoreClearMode.BY_GLOBAL_PTR) {
+            throw new IOException("BY_GLOBAL_PTR is not a chained body");
+        }
+        return dryRunShellcodeSize(plan);
+    }
+
+    static byte[] previewChainedBodyBytes(PatchPlan plan, long shellVaddr) throws IOException {
+        if (plan == null) {
+            throw new IOException("missing plan");
+        }
+        if (plan.kind != PatchPlan.Kind.FREE_SLOT_CLEAR) {
+            throw new IOException("unsupported kind for chained preview");
+        }
+        long freeVaddr = plan.freeElfVaddr;
+
+        if (plan.mode == PatchPlan.StoreClearMode.BY_BASE_OFFSET) {
+            if (plan.storeBaseRegister == null) {
+                throw new IOException("missing storeBaseRegister");
+            }
+            int storeBaseNum = X64.regNumber(plan.storeBaseRegister.getName());
+            if (storeBaseNum < 0 || storeBaseNum == X64.RSP) {
+                throw new IOException("unsupported storeBaseRegister");
+            }
+            if (storeBaseNum == X64Shellcode.SCRATCH_R11) {
+                throw new IOException("storeBaseRegister conflicts with r11 scratch");
+            }
+            return X64Shellcode.buildBaseOffsetChained(shellVaddr, freeVaddr, storeBaseNum, plan.storeSymbolElfVaddr);
+        }
+        if (plan.mode == PatchPlan.StoreClearMode.BY_STACK_INDEX) {
+            if (plan.idxWidthBits != 32) {
+                throw new IOException("unsupported idxWidthBits");
+            }
+            return X64Shellcode.buildStackIndexChained(shellVaddr, freeVaddr, plan.rbpDisp, plan.scale, plan.baseSymbolElfVaddr);
+        }
+        if (plan.mode == PatchPlan.StoreClearMode.BY_GLOBAL_PTR) {
+            throw new IOException("BY_GLOBAL_PTR is not a chained body");
+        }
+
+        if (plan.idxLiveRegister == null) {
+            throw new IOException("missing idxLiveRegister");
+        }
+        int idxRegNum = X64.regNumber(plan.idxLiveRegister.getName());
+        if (idxRegNum < 0 || idxRegNum == X64.RSP) {
+            throw new IOException("unsupported idxLiveRegister");
+        }
+        ScratchChoice scratch = X64Shellcode.chooseScratchForIndex(idxRegNum);
+        if (!scratch.ok) {
+            throw new IOException("cannot select scratch register");
+        }
+        return X64Shellcode.buildIndexChained(shellVaddr, freeVaddr, plan.globalBaseAddress,
+                idxRegNum, plan.scale, scratch.regNum);
+    }
+
+    static int previewGlobalPtrBodySizeBytes(PatchPlan plan) throws IOException {
+        if (plan == null) {
+            throw new IOException("missing plan");
+        }
+        if (plan.kind != PatchPlan.Kind.FREE_SLOT_CLEAR || plan.mode != PatchPlan.StoreClearMode.BY_GLOBAL_PTR) {
+            throw new IOException("unsupported kind/mode for GLOBAL_PTR preview");
+        }
+        if (plan.clearWidthBytes != 8) {
+            throw new IOException("unsupported clearWidthBytes");
+        }
+        PatchPlan[] cands = plan.mergedCandidates;
+        int n = (cands != null && cands.length >= 2) ? cands.length : 1;
+        int stubLen = X64Shellcode.buildGlobalPtr(0, 0, 0, 0).length;
+        return stubLen * n;
+    }
+
+    static byte[] previewGlobalPtrBodyBytes(PatchPlan plan, long shellVaddr) throws IOException {
+        if (plan == null) {
+            throw new IOException("missing plan");
+        }
+        if (plan.kind != PatchPlan.Kind.FREE_SLOT_CLEAR || plan.mode != PatchPlan.StoreClearMode.BY_GLOBAL_PTR) {
+            throw new IOException("unsupported kind/mode for GLOBAL_PTR preview");
+        }
+        if (plan.clearWidthBytes != 8) {
+            throw new IOException("unsupported clearWidthBytes");
+        }
+        long freeVaddr = plan.freeElfVaddr;
+        PatchPlan[] cands = plan.mergedCandidates;
+        if (cands != null && cands.length >= 2) {
+            int payloadSize = previewGlobalPtrBodySizeBytes(plan);
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(payloadSize);
+            for (int i = 0; i < cands.length; i++) {
+                PatchPlan p = cands[i];
+                long stubVaddr = shellVaddr + out.size();
+                byte[] stub = X64Shellcode.buildGlobalPtr(stubVaddr, freeVaddr, p.resumeElfVaddr, p.globalPtrElfVaddr);
+                out.write(stub);
+            }
+            return out.toByteArray();
+        }
+        return X64Shellcode.buildGlobalPtr(shellVaddr, freeVaddr, plan.resumeElfVaddr, plan.globalPtrElfVaddr);
     }
 
     public PatchAttempt buildPatchAttempt(Program program, File originalElf, FreeCallLocator.FreeCallSite site, StorageLocation storage) {
@@ -108,8 +338,12 @@ public final class FreeCallAutoPatcher {
                 return debugDecision(callAddressForSummary, storage, early);
             }
             long scaleLong = storage.getScale();
-            if (scaleLong != 1 && scaleLong != 2 && scaleLong != 4 && scaleLong != 8) {
-                early = PatchAttempt.fail("unsupported scale");
+            if (scaleLong <= 0) {
+                early = PatchAttempt.fail("invalid scale");
+                return debugDecision(callAddressForSummary, storage, early);
+            }
+            if (scaleLong > Integer.MAX_VALUE) {
+                early = PatchAttempt.fail("scale too large");
                 return debugDecision(callAddressForSummary, storage, early);
             }
             scale = (int) scaleLong;
@@ -156,19 +390,13 @@ public final class FreeCallAutoPatcher {
             return debugDecision(callAddressForSummary, storage, early);
         }
 
-        byte[] ehBytes;
-        try (FileChannel ch = FileChannel.open(originalElf.toPath(), StandardOpenOption.READ)) {
-            ehBytes = readFully(ch, ehFrame.offset, (int) ehFrame.size);
-        } catch (IOException ex) {
-            early = PatchAttempt.fail("failed to read .eh_frame bytes");
-            return debugDecision(callAddressForSummary, storage, early);
-        }
+        EhFramePatchArena.ArenaBounds arenaBounds = EhFramePatchArena.computeBounds(elf, ehFrame);
         if (DebugFlags.PATCH_DEBUG) {
             System.out.println("[dangling][EH_FRAME]");
             System.out.println("  offset=0x" + Long.toHexString(ehFrame.offset) +
                     " vaddr=0x" + Long.toHexString(ehFrame.addr) +
                     " size=0x" + Long.toHexString(ehFrame.size));
-            System.out.println("  injectPolicy=OVERWRITE_CONTENT");
+            System.out.println("  injectPolicy=PATCH_ARENA_APPEND");
         }
 
         long imageBase = program.getImageBase() != null ? program.getImageBase().getOffset() : 0;
@@ -214,29 +442,93 @@ public final class FreeCallAutoPatcher {
                 return debugDecision(callAddressForSummary, storage, early);
             }
 
-            int shellSize = X64Shellcode.sizeGlobalPtr();
-            int injectOffInEh = alignUp(EH_FRAME_INJECT_OFF, 8);
-            if ((long) injectOffInEh + (long) shellSize > ehFrame.size) {
-                early = PatchAttempt.fail(".eh_frame too small for overwrite injection");
-                return debugDecision(callAddressForSummary, storage, early);
-            }
-            long shellElfVaddr = ehFrame.addr + (long) injectOffInEh;
-            Address ehShell = toProgramAddress(program, addressDelta, shellElfVaddr);
+            int shellSize = X64Shellcode.sizeGlobalPtrChained();
 
-            int callOff = X64Shellcode.callSiteOffsetGlobalPtr();
-            if (callOff < 0 || !X64.fitsRel32(shellElfVaddr + callOff, freeElfVaddr, 5)) {
-                early = PatchAttempt.fail("call rel32 out of range");
-                return debugDecision(callAddressForSummary, storage, early);
+            PatchPlan tmp = new PatchPlan(
+                    PatchPlan.Kind.FREE_SLOT_CLEAR,
+                    hookAddress,
+                    resumeAddress,
+                    hookLen,
+                    imageBase,
+                    addressDelta,
+                    hookElfVaddr,
+                    resumeElfVaddr,
+                    freeElfVaddr,
+                    0,
+                    shellSize,
+                    null,
+                    null,
+                    PatchPlan.StoreClearMode.BY_GLOBAL_PTR,
+                    null,
+                    0,
+                    0,
+                    0,
+                    0,
+                    globalPtrElfVaddr,
+                    8,
+                    0,
+                    1,
+                    null,
+                    load,
+                    freeTarget,
+                    0,
+                    0,
+                    null,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0);
+            long instanceId = PatchChainManager.patchInstanceId(tmp);
+            long dispatcherInstanceId = PatchChainManager.dispatcherInstanceId(hookElfVaddr, resumeElfVaddr);
+            long shellElfVaddr;
+            try (FileChannel ch = FileChannel.open(originalElf.toPath(), StandardOpenOption.READ)) {
+                EhFramePatchArena.setDebugElfPath(originalElf.getAbsolutePath());
+                EhFramePatchArena.PreviewSession ps = EhFramePatchArena.openPreviewSession(ch, ehFrame, arenaBounds);
+                EhFramePatchArena.AllocResult dispPrev = ps.reserve(PatchChainManager.DISPATCHER_SIZE, dispatcherInstanceId);
+                if (!X64.fitsRel32(hookElfVaddr, dispPrev.codeVa, 5)) {
+                    early = PatchAttempt.fail("hook->dispatcher jmp rel32 out of range");
+                    return debugDecision(callAddressForSummary, storage, early);
+                }
+
+                EhFramePatchArena.AllocResult bodyPrev = ps.reserve(shellSize, instanceId);
+                int callOff = X64Shellcode.callSiteOffsetGlobalPtrChained();
+                if (callOff < 0 || !X64.fitsRel32(bodyPrev.codeVa + callOff, freeElfVaddr, 5)) {
+                    early = PatchAttempt.fail("call rel32 out of range");
+                    return debugDecision(callAddressForSummary, storage, early);
+                }
+                ps.reserve(PatchChainManager.ARENA_NODE_PAYLOAD_SIZE,
+                        PatchChainManager.chainNodeInstanceId(hookElfVaddr, instanceId));
+                shellElfVaddr = bodyPrev.codeVa;
+                EhFramePatchArena.clearDebugElfPath();
+            } catch (IOException ex) {
+                EhFramePatchArena.clearDebugElfPath();
+                long hardMax = arenaBounds != null ? (long) arenaBounds.hardMax : Math.min(0xffffL, ehFrame.size);
+                long minPayloadVa = ehFrame.addr + ((8L + 15L) & ~15L) + 16L;
+                long dispMinVa = minPayloadVa;
+                long dispMaxVa = (ehFrame.addr + hardMax - (16L + (long) PatchChainManager.DISPATCHER_SIZE)) & ~15L;
+                long bodyMinVa = minPayloadVa;
+                long bodyMaxVa = (ehFrame.addr + hardMax - (16L + (long) shellSize)) & ~15L;
+                if (DebugFlags.PATCH_DEBUG || Boolean.getBoolean("awdp.arena.debug")) {
+                    System.err.println("[arena][warn] preview failed during analysis; degrading checks. reason='" + ex.getMessage() + "'");
+                }
+                boolean okDisp = X64.fitsRel32(hookElfVaddr, dispMinVa, 5) && X64.fitsRel32(hookElfVaddr, dispMaxVa, 5);
+                int callOff = X64Shellcode.callSiteOffsetGlobalPtrChained();
+                boolean okBody = callOff >= 0 &&
+                        X64.fitsRel32(bodyMinVa + (long) callOff, freeElfVaddr, 5) &&
+                        X64.fitsRel32(bodyMaxVa + (long) callOff, freeElfVaddr, 5);
+                if (!okDisp) {
+                    early = PatchAttempt.fail("hook->dispatcher jmp rel32 out of range (degraded)");
+                    return debugDecision(callAddressForSummary, storage, early);
+                }
+                if (!okBody) {
+                    early = PatchAttempt.fail("call rel32 out of range (degraded)");
+                    return debugDecision(callAddressForSummary, storage, early);
+                }
+                shellElfVaddr = bodyMinVa;
             }
-            int jmpOff = X64Shellcode.jmpSiteOffsetGlobalPtr();
-            if (jmpOff < 0 || !X64.fitsRel32(shellElfVaddr + jmpOff, resumeElfVaddr, 5)) {
-                early = PatchAttempt.fail("jmp rel32 out of range");
-                return debugDecision(callAddressForSummary, storage, early);
-            }
-            if (!X64.fitsRel32(hookElfVaddr, shellElfVaddr, 5)) {
-                early = PatchAttempt.fail("hook->shell jmp rel32 out of range");
-                return debugDecision(callAddressForSummary, storage, early);
-            }
+            Address ehShell = toProgramAddress(program, addressDelta, shellElfVaddr);
             if (DebugFlags.PATCH_DEBUG) {
                 int ripDisp32 = -1;
                 try {
@@ -352,47 +644,105 @@ public final class FreeCallAutoPatcher {
                     return debugDecision(callAddressForSummary, storage, early);
                 }
 
-                int shellSize = X64Shellcode.sizeBaseOffset(storeBaseNum);
-                int injectOffInEh = alignUp(EH_FRAME_INJECT_OFF, 8);
-                if ((long) injectOffInEh + (long) shellSize > ehFrame.size) {
-                    if (DebugFlags.PATCH_DEBUG) {
-                        System.out.println("[dangling][EH_FRAME][REJECT]");
-                        System.out.println("  injectOffInEh=0x" + Integer.toHexString(injectOffInEh));
-                        System.out.println("  shellcodeSize=0x" + Integer.toHexString(shellSize));
-                        System.out.println("  reason=section_too_small");
-                        System.out.println("  needed=0x" + Integer.toHexString(shellSize));
-                        System.out.println("  available=0x" + Long.toHexString(Math.max(0, ehFrame.size - injectOffInEh)));
+                int shellSize = X64Shellcode.sizeBaseOffsetChained(storeBaseNum);
+
+                PatchPlan tmp = new PatchPlan(
+                        PatchPlan.Kind.FREE_SLOT_CLEAR,
+                        hookAddress,
+                        resumeAddress,
+                        hookLen,
+                        imageBase,
+                        addressDelta,
+                        hookElfVaddr,
+                        resumeElfVaddr,
+                        freeElfVaddr,
+                        0,
+                        shellSize,
+                        idxExprRegisterRaw,
+                        null,
+                        PatchPlan.StoreClearMode.BY_BASE_OFFSET,
+                        storeBase,
+                        baseOffset.storeSymbolElfVaddr,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        globalBaseAddressElf,
+                        scale,
+                        null,
+                        load,
+                        freeTarget,
+                        0,
+                        0,
+                        null,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0);
+                long instanceId = PatchChainManager.patchInstanceId(tmp);
+                long dispatcherInstanceId = PatchChainManager.dispatcherInstanceId(hookElfVaddr, resumeElfVaddr);
+                long shellElfVaddr;
+                boolean degradedPreview = false;
+                long bodyMaxVa = 0;
+                try (FileChannel ch = FileChannel.open(originalElf.toPath(), StandardOpenOption.READ)) {
+                    EhFramePatchArena.setDebugElfPath(originalElf.getAbsolutePath());
+                    EhFramePatchArena.PreviewSession ps = EhFramePatchArena.openPreviewSession(ch, ehFrame, arenaBounds);
+                    EhFramePatchArena.AllocResult dispPrev = ps.reserve(PatchChainManager.DISPATCHER_SIZE, dispatcherInstanceId);
+                    if (!X64.fitsRel32(hookElfVaddr, dispPrev.codeVa, 5)) {
+                        early = PatchAttempt.fail("hook->dispatcher jmp rel32 out of range");
+                        return debugDecision(callAddressForSummary, storage, early);
                     }
-                    early = PatchAttempt.fail(".eh_frame too small for overwrite injection");
-                    return debugDecision(callAddressForSummary, storage, early);
+
+                    EhFramePatchArena.AllocResult bodyPrev = ps.reserve(shellSize, instanceId);
+                    int callOff = X64Shellcode.callSiteOffsetBaseOffsetChained(storeBaseNum);
+                    if (callOff < 0 || !X64.fitsRel32(bodyPrev.codeVa + callOff, freeElfVaddr, 5)) {
+                        early = PatchAttempt.fail("call rel32 out of range");
+                        return debugDecision(callAddressForSummary, storage, early);
+                    }
+                    ps.reserve(PatchChainManager.ARENA_NODE_PAYLOAD_SIZE,
+                            PatchChainManager.chainNodeInstanceId(hookElfVaddr, instanceId));
+                    shellElfVaddr = bodyPrev.codeVa;
+                    EhFramePatchArena.clearDebugElfPath();
+                } catch (IOException ex) {
+                    EhFramePatchArena.clearDebugElfPath();
+                    degradedPreview = true;
+                    long hardMax = arenaBounds != null ? (long) arenaBounds.hardMax : Math.min(0xffffL, ehFrame.size);
+                    long minPayloadVa = ehFrame.addr + ((8L + 15L) & ~15L) + 16L;
+                    long dispMinVa = minPayloadVa;
+                    long dispMaxVa = (ehFrame.addr + hardMax - (16L + (long) PatchChainManager.DISPATCHER_SIZE)) & ~15L;
+                    long bodyMinVa = minPayloadVa;
+                    bodyMaxVa = (ehFrame.addr + hardMax - (16L + (long) shellSize)) & ~15L;
+                    if (DebugFlags.PATCH_DEBUG || Boolean.getBoolean("awdp.arena.debug")) {
+                        System.err.println("[arena][warn] preview failed during analysis; degrading checks. reason='" + ex.getMessage() + "'");
+                    }
+                    boolean okDisp = X64.fitsRel32(hookElfVaddr, dispMinVa, 5) && X64.fitsRel32(hookElfVaddr, dispMaxVa, 5);
+                    int callOff = X64Shellcode.callSiteOffsetBaseOffsetChained(storeBaseNum);
+                    boolean okBody = callOff >= 0 &&
+                            X64.fitsRel32(bodyMinVa + (long) callOff, freeElfVaddr, 5) &&
+                            X64.fitsRel32(bodyMaxVa + (long) callOff, freeElfVaddr, 5);
+                    if (!okDisp) {
+                        early = PatchAttempt.fail("hook->dispatcher jmp rel32 out of range (degraded)");
+                        return debugDecision(callAddressForSummary, storage, early);
+                    }
+                    if (!okBody) {
+                        early = PatchAttempt.fail("call rel32 out of range (degraded)");
+                        return debugDecision(callAddressForSummary, storage, early);
+                    }
+                    shellElfVaddr = bodyMinVa;
                 }
-                if (DebugFlags.PATCH_DEBUG) {
-                    System.out.println("  injectOffInEh=0x" + Integer.toHexString(injectOffInEh) +
-                            " shellcodeSize=0x" + Integer.toHexString(shellSize));
-                }
-                long shellElfVaddr = ehFrame.addr + (long) injectOffInEh;
                 Address ehShell = toProgramAddress(program, addressDelta, shellElfVaddr);
 
                 int ripDisp32;
                 try {
                     ripDisp32 = X64Shellcode.computeRipDisp32ForBaseSymbol(shellElfVaddr, baseOffset.storeSymbolElfVaddr, storeBaseNum);
+                    if (degradedPreview) {
+                        X64Shellcode.computeRipDisp32ForBaseSymbol(bodyMaxVa, baseOffset.storeSymbolElfVaddr, storeBaseNum);
+                    }
                 } catch (IllegalArgumentException ex) {
                     early = PatchAttempt.fail("base symbol rip disp32 out of range");
-                    return debugDecision(callAddressForSummary, storage, early);
-                }
-
-                int callOff = X64Shellcode.callSiteOffsetBaseOffset(storeBaseNum);
-                if (callOff < 0 || !X64.fitsRel32(shellElfVaddr + callOff, freeElfVaddr, 5)) {
-                    early = PatchAttempt.fail("call rel32 out of range");
-                    return debugDecision(callAddressForSummary, storage, early);
-                }
-                int jmpOff = X64Shellcode.jmpSiteOffsetBaseOffset(storeBaseNum);
-                if (jmpOff < 0 || !X64.fitsRel32(shellElfVaddr + jmpOff, resumeElfVaddr, 5)) {
-                    early = PatchAttempt.fail("jmp rel32 out of range");
-                    return debugDecision(callAddressForSummary, storage, early);
-                }
-                if (!X64.fitsRel32(hookElfVaddr, shellElfVaddr, 5)) {
-                    early = PatchAttempt.fail("hook->shell jmp rel32 out of range");
                     return debugDecision(callAddressForSummary, storage, early);
                 }
                 if (DebugFlags.PATCH_DEBUG) {
@@ -483,14 +833,7 @@ public final class FreeCallAutoPatcher {
             if (idxDeadAtCall || idxExprIsSubregister) {
                 StackIndexInfo stackIdx = tryDeriveStackIndex(program, hookAddress, idxExprRegister64, scale, globalBaseAddressElf, addressDelta);
                 if (stackIdx != null) {
-                    int shellSize = X64Shellcode.sizeStackIndex(scale, stackIdx.rbpDisp);
-                    int injectOffInEh = alignUp(EH_FRAME_INJECT_OFF, 8);
-                    if ((long) injectOffInEh + (long) shellSize > ehFrame.size) {
-                        early = PatchAttempt.fail(".eh_frame too small for overwrite injection");
-                        return debugDecision(callAddressForSummary, storage, early);
-                    }
-                    long shellElfVaddr = ehFrame.addr + (long) injectOffInEh;
-                    Address ehShell = toProgramAddress(program, addressDelta, shellElfVaddr);
+                    int shellSize = X64Shellcode.sizeStackIndexChained(scale, stackIdx.rbpDisp);
                     if (DebugFlags.PATCH_DEBUG) {
                         System.out.println("[dangling][STORE_CLEAR]");
                         System.out.println("  mode=BY_STACK_INDEX");
@@ -500,17 +843,99 @@ public final class FreeCallAutoPatcher {
                         System.out.println("  baseSymbolElfVaddr=0x" + Long.toHexString(globalBaseAddressElf));
                         System.out.println("  reason=" + (idxDeadAtCall ? "index_clobbered_by_load" : "idx_live_not_proven"));
                     }
-                    int callOff = X64Shellcode.callSiteOffsetStackIndex(scale, stackIdx.rbpDisp);
-                    int jmpOff = X64Shellcode.jmpSiteOffsetStackIndex(scale, stackIdx.rbpDisp);
-                    if (callOff < 0 || jmpOff < 0 ||
-                            !X64.fitsRel32(shellElfVaddr + callOff, freeElfVaddr, 5) ||
-                            !X64.fitsRel32(shellElfVaddr + jmpOff, resumeElfVaddr, 5) ||
-                            !X64.fitsRel32(hookElfVaddr, shellElfVaddr, 5)) {
-                        early = PatchAttempt.fail("rel32 out of range");
-                        return debugDecision(callAddressForSummary, storage, early);
+                    PatchPlan tmp = new PatchPlan(
+                            PatchPlan.Kind.FREE_SLOT_CLEAR,
+                            hookAddress,
+                            resumeAddress,
+                            hookLen,
+                            imageBase,
+                            addressDelta,
+                            hookElfVaddr,
+                            resumeElfVaddr,
+                            freeElfVaddr,
+                            0,
+                            shellSize,
+                            idxExprRegisterRaw,
+                            null,
+                            PatchPlan.StoreClearMode.BY_STACK_INDEX,
+                            null,
+                            0,
+                            stackIdx.rbpDisp,
+                            32,
+                            globalBaseAddressElf,
+                            0,
+                            0,
+                            globalBaseAddressElf,
+                            scale,
+                            null,
+                            load,
+                            freeTarget,
+                            0,
+                            0,
+                            null,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0);
+                    long instanceId = PatchChainManager.patchInstanceId(tmp);
+                    long dispatcherInstanceId = PatchChainManager.dispatcherInstanceId(hookElfVaddr, resumeElfVaddr);
+                    long shellElfVaddr;
+                    boolean degradedPreview = false;
+                    long bodyMaxVa = 0;
+                    try (FileChannel ch = FileChannel.open(originalElf.toPath(), StandardOpenOption.READ)) {
+                        EhFramePatchArena.setDebugElfPath(originalElf.getAbsolutePath());
+                        EhFramePatchArena.PreviewSession ps = EhFramePatchArena.openPreviewSession(ch, ehFrame, arenaBounds);
+                        EhFramePatchArena.AllocResult dispPrev = ps.reserve(PatchChainManager.DISPATCHER_SIZE, dispatcherInstanceId);
+                        if (!X64.fitsRel32(hookElfVaddr, dispPrev.codeVa, 5)) {
+                            early = PatchAttempt.fail("hook->dispatcher jmp rel32 out of range");
+                            return debugDecision(callAddressForSummary, storage, early);
+                        }
+
+                        EhFramePatchArena.AllocResult bodyPrev = ps.reserve(shellSize, instanceId);
+                        int callOff = X64Shellcode.callSiteOffsetStackIndexChained(scale, stackIdx.rbpDisp);
+                        if (callOff < 0 || !X64.fitsRel32(bodyPrev.codeVa + callOff, freeElfVaddr, 5)) {
+                            early = PatchAttempt.fail("call rel32 out of range");
+                            return debugDecision(callAddressForSummary, storage, early);
+                        }
+                        ps.reserve(PatchChainManager.ARENA_NODE_PAYLOAD_SIZE,
+                                PatchChainManager.chainNodeInstanceId(hookElfVaddr, instanceId));
+                        shellElfVaddr = bodyPrev.codeVa;
+                        EhFramePatchArena.clearDebugElfPath();
+                    } catch (IOException ex) {
+                        EhFramePatchArena.clearDebugElfPath();
+                        degradedPreview = true;
+                        long hardMax = arenaBounds != null ? (long) arenaBounds.hardMax : Math.min(0xffffL, ehFrame.size);
+                        long minPayloadVa = ehFrame.addr + ((8L + 15L) & ~15L) + 16L;
+                        long dispMinVa = minPayloadVa;
+                        long dispMaxVa = (ehFrame.addr + hardMax - (16L + (long) PatchChainManager.DISPATCHER_SIZE)) & ~15L;
+                        long bodyMinVa = minPayloadVa;
+                        bodyMaxVa = (ehFrame.addr + hardMax - (16L + (long) shellSize)) & ~15L;
+                        if (DebugFlags.PATCH_DEBUG || Boolean.getBoolean("awdp.arena.debug")) {
+                            System.err.println("[arena][warn] preview failed during analysis; degrading checks. reason='" + ex.getMessage() + "'");
+                        }
+                        boolean okDisp = X64.fitsRel32(hookElfVaddr, dispMinVa, 5) && X64.fitsRel32(hookElfVaddr, dispMaxVa, 5);
+                        int callOff = X64Shellcode.callSiteOffsetStackIndexChained(scale, stackIdx.rbpDisp);
+                        boolean okBody = callOff >= 0 &&
+                                X64.fitsRel32(bodyMinVa + (long) callOff, freeElfVaddr, 5) &&
+                                X64.fitsRel32(bodyMaxVa + (long) callOff, freeElfVaddr, 5);
+                        if (!okDisp) {
+                            early = PatchAttempt.fail("hook->dispatcher jmp rel32 out of range (degraded)");
+                            return debugDecision(callAddressForSummary, storage, early);
+                        }
+                        if (!okBody) {
+                            early = PatchAttempt.fail("call rel32 out of range (degraded)");
+                            return debugDecision(callAddressForSummary, storage, early);
+                        }
+                        shellElfVaddr = bodyMinVa;
                     }
+                    Address ehShell = toProgramAddress(program, addressDelta, shellElfVaddr);
                     try {
                         X64Shellcode.computeRipDisp32ForStackIndexBase(shellElfVaddr, globalBaseAddressElf, scale, stackIdx.rbpDisp);
+                        if (degradedPreview) {
+                            X64Shellcode.computeRipDisp32ForStackIndexBase(bodyMaxVa, globalBaseAddressElf, scale, stackIdx.rbpDisp);
+                        }
                     } catch (IllegalArgumentException ex) {
                         early = PatchAttempt.fail("base symbol rip disp32 out of range");
                         return debugDecision(callAddressForSummary, storage, early);
@@ -581,41 +1006,91 @@ public final class FreeCallAutoPatcher {
                     " live=" + idxLiveRegister.getName() + " at call @" + formatAddress(site.getAddress()));
         }
 
-        int shellSize = X64Shellcode.sizeIndex(idxLiveRegNum, scale, scratch.regNum);
-        int injectOffInEh = alignUp(EH_FRAME_INJECT_OFF, 8);
-        if ((long) injectOffInEh + (long) shellSize > ehFrame.size) {
-            if (DebugFlags.PATCH_DEBUG) {
-                System.out.println("[dangling][EH_FRAME][REJECT]");
-                System.out.println("  injectOffInEh=0x" + Integer.toHexString(injectOffInEh));
-                System.out.println("  shellcodeSize=0x" + Integer.toHexString(shellSize));
-                System.out.println("  reason=section_too_small");
-                System.out.println("  needed=0x" + Integer.toHexString(shellSize));
-                System.out.println("  available=0x" + Long.toHexString(Math.max(0, ehFrame.size - injectOffInEh)));
+        int shellSize = X64Shellcode.sizeIndexChained(idxLiveRegNum, scale, scratch.regNum);
+        PatchPlan tmp = new PatchPlan(
+                PatchPlan.Kind.FREE_SLOT_CLEAR,
+                hookAddress,
+                resumeAddress,
+                hookLen,
+                imageBase,
+                addressDelta,
+                hookElfVaddr,
+                resumeElfVaddr,
+                freeElfVaddr,
+                0,
+                shellSize,
+                idxExprRegisterRaw,
+                idxLiveRegister,
+                PatchPlan.StoreClearMode.BY_INDEX,
+                null,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                globalBaseAddressElf,
+                scale,
+                null,
+                load,
+                freeTarget,
+                0,
+                0,
+                null,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0);
+        long instanceId = PatchChainManager.patchInstanceId(tmp);
+        long dispatcherInstanceId = PatchChainManager.dispatcherInstanceId(hookElfVaddr, resumeElfVaddr);
+        long shellElfVaddr;
+        try (FileChannel ch = FileChannel.open(originalElf.toPath(), StandardOpenOption.READ)) {
+            EhFramePatchArena.setDebugElfPath(originalElf.getAbsolutePath());
+            EhFramePatchArena.PreviewSession ps = EhFramePatchArena.openPreviewSession(ch, ehFrame, arenaBounds);
+            EhFramePatchArena.AllocResult dispPrev = ps.reserve(PatchChainManager.DISPATCHER_SIZE, dispatcherInstanceId);
+            if (!X64.fitsRel32(hookElfVaddr, dispPrev.codeVa, 5)) {
+                early = PatchAttempt.fail("hook->dispatcher jmp rel32 out of range");
+                return debugDecision(callAddressForSummary, storage, early);
             }
-            early = PatchAttempt.fail(".eh_frame too small for overwrite injection");
-            return debugDecision(callAddressForSummary, storage, early);
+            EhFramePatchArena.AllocResult bodyPrev = ps.reserve(shellSize, instanceId);
+            int callOff = X64Shellcode.callSiteOffsetIndexChained(idxLiveRegNum, scale, scratch.regNum);
+            if (callOff < 0 || !X64.fitsRel32(bodyPrev.codeVa + callOff, freeElfVaddr, 5)) {
+                early = PatchAttempt.fail("call rel32 out of range");
+                return debugDecision(callAddressForSummary, storage, early);
+            }
+            ps.reserve(PatchChainManager.ARENA_NODE_PAYLOAD_SIZE,
+                    PatchChainManager.chainNodeInstanceId(hookElfVaddr, instanceId));
+            shellElfVaddr = bodyPrev.codeVa;
+            EhFramePatchArena.clearDebugElfPath();
+        } catch (IOException ex) {
+            EhFramePatchArena.clearDebugElfPath();
+            long hardMax = arenaBounds != null ? (long) arenaBounds.hardMax : Math.min(0xffffL, ehFrame.size);
+            long minPayloadVa = ehFrame.addr + ((8L + 15L) & ~15L) + 16L;
+            long dispMinVa = minPayloadVa;
+            long dispMaxVa = (ehFrame.addr + hardMax - (16L + (long) PatchChainManager.DISPATCHER_SIZE)) & ~15L;
+            long bodyMinVa = minPayloadVa;
+            long bodyMaxVa = (ehFrame.addr + hardMax - (16L + (long) shellSize)) & ~15L;
+            if (DebugFlags.PATCH_DEBUG || Boolean.getBoolean("awdp.arena.debug")) {
+                System.err.println("[arena][warn] preview failed during analysis; degrading checks. reason='" + ex.getMessage() + "'");
+            }
+            boolean okDisp = X64.fitsRel32(hookElfVaddr, dispMinVa, 5) && X64.fitsRel32(hookElfVaddr, dispMaxVa, 5);
+            int callOff = X64Shellcode.callSiteOffsetIndexChained(idxLiveRegNum, scale, scratch.regNum);
+            boolean okBody = callOff >= 0 &&
+                    X64.fitsRel32(bodyMinVa + (long) callOff, freeElfVaddr, 5) &&
+                    X64.fitsRel32(bodyMaxVa + (long) callOff, freeElfVaddr, 5);
+            if (!okDisp) {
+                early = PatchAttempt.fail("hook->dispatcher jmp rel32 out of range (degraded)");
+                return debugDecision(callAddressForSummary, storage, early);
+            }
+            if (!okBody) {
+                early = PatchAttempt.fail("call rel32 out of range (degraded)");
+                return debugDecision(callAddressForSummary, storage, early);
+            }
+            shellElfVaddr = bodyMinVa;
         }
-        if (DebugFlags.PATCH_DEBUG) {
-            System.out.println("  injectOffInEh=0x" + Integer.toHexString(injectOffInEh) +
-                    " shellcodeSize=0x" + Integer.toHexString(shellSize));
-        }
-        long shellElfVaddr = ehFrame.addr + (long) injectOffInEh;
         Address ehShell = toProgramAddress(program, addressDelta, shellElfVaddr);
-
-        int callOff = X64Shellcode.callSiteOffsetIndex(idxLiveRegNum, scale, scratch.regNum);
-        if (callOff < 0 || !X64.fitsRel32(shellElfVaddr + callOff, freeElfVaddr, 5)) {
-            early = PatchAttempt.fail("call rel32 out of range");
-            return debugDecision(callAddressForSummary, storage, early);
-        }
-        int jmpOff = X64Shellcode.jmpSiteOffsetIndex(idxLiveRegNum, scale, scratch.regNum);
-        if (jmpOff < 0 || !X64.fitsRel32(shellElfVaddr + jmpOff, resumeElfVaddr, 5)) {
-            early = PatchAttempt.fail("jmp rel32 out of range");
-            return debugDecision(callAddressForSummary, storage, early);
-        }
-        if (!X64.fitsRel32(hookElfVaddr, shellElfVaddr, 5)) {
-            early = PatchAttempt.fail("hook->shell jmp rel32 out of range");
-            return debugDecision(callAddressForSummary, storage, early);
-        }
 
         PatchPlan plan = new PatchPlan(
                 PatchPlan.Kind.FREE_SLOT_CLEAR,
@@ -756,7 +1231,6 @@ public final class FreeCallAutoPatcher {
         if (program == null || ins == null || rbp64 == null || ins.getNumOperands() < 2) {
             return null;
         }
-        int t = ins.getOperandType(1);
         String rep = ins.getDefaultOperandRepresentation(1);
         if (rep == null || !rep.contains("[")) {
             return null;
@@ -835,8 +1309,9 @@ public final class FreeCallAutoPatcher {
             throw new IOException("PT_LOAD mismatch for .eh_frame");
         }
 
+        EhFramePatchArena.ArenaBounds arenaBounds = EhFramePatchArena.computeBounds(elf, ehFrame);
+
         long hookVaddr = plan.hookElfVaddr;
-        long shellVaddr = plan.shellcodeElfVaddr;
         long resumeVaddr = plan.resumeElfVaddr;
         long freeVaddr = plan.freeElfVaddr;
 
@@ -844,96 +1319,197 @@ public final class FreeCallAutoPatcher {
         if (hookSeg == null) {
             throw new IOException("cannot map hook address to file");
         }
-        ProgramHeader shellSeg = elf.findLoadSegmentContainingVaddr(shellVaddr);
-        if (shellSeg == null || shellSeg.index != load.index) {
-            throw new IOException(".eh_frame injection is not within expected PT_LOAD");
-        }
 
-        long hookFileOff = hookSeg.mapVaddrToFileOffset(hookVaddr);
-        long shellFileOff = shellSeg.mapVaddrToFileOffset(shellVaddr);
-        int injectOffInEh = (int) (shellVaddr - ehFrame.addr);
-        if (injectOffInEh < 0) {
-            throw new IOException("shellcode vaddr is before .eh_frame");
-        }
-        long shellFileOffBySection = ehFrame.offset + (long) injectOffInEh;
-        if (shellFileOffBySection != shellFileOff) {
-            throw new IOException("shellcode file offset mapping mismatch for .eh_frame");
-        }
+        // Patch-stage merge: multiple GLOBAL_PTR clear-after-free candidates can be applied as a
+        // single arena entry with multiple independent stubs.
+        boolean mergedGlobalPtr = plan.kind == PatchPlan.Kind.FREE_SLOT_CLEAR &&
+                plan.mode == PatchPlan.StoreClearMode.BY_GLOBAL_PTR &&
+                plan.clearWidthBytes == 8 &&
+                plan.mergedCandidates != null && plan.mergedCandidates.length >= 2;
 
-        byte[] shellcode;
-        if (plan.mode == PatchPlan.StoreClearMode.BY_BASE_OFFSET) {
-            if (plan.storeBaseRegister == null) {
-                throw new IOException("missing storeBaseRegister");
-            }
-            int storeBaseNum = X64.regNumber(plan.storeBaseRegister.getName());
-            if (storeBaseNum < 0 || storeBaseNum == X64.RSP) {
-                throw new IOException("unsupported storeBaseRegister");
-            }
-            if (storeBaseNum == X64Shellcode.SCRATCH_R11) {
-                throw new IOException("storeBaseRegister conflicts with r11 scratch");
-            }
-            // Base symbol is RIP-relative in PIE/ET_DYN; never emit absolute disp32 stores.
-            shellcode = X64Shellcode.buildBaseOffset(shellVaddr, freeVaddr, resumeVaddr, storeBaseNum, plan.storeSymbolElfVaddr);
-        } else if (plan.mode == PatchPlan.StoreClearMode.BY_GLOBAL_PTR) {
-            if (plan.clearWidthBytes != 8) {
-                throw new IOException("unsupported clearWidthBytes");
-            }
-            shellcode = X64Shellcode.buildGlobalPtr(shellVaddr, freeVaddr, resumeVaddr, plan.globalPtrElfVaddr);
-        } else if (plan.mode == PatchPlan.StoreClearMode.BY_STACK_INDEX) {
-            if (plan.idxWidthBits != 32) {
-                throw new IOException("unsupported idxWidthBits");
-            }
-            // Requires an RBP-based frame pointer to reload idx after the clobbering load.
-            shellcode = X64Shellcode.buildStackIndex(shellVaddr, freeVaddr, resumeVaddr, plan.rbpDisp, plan.scale, plan.baseSymbolElfVaddr);
-        } else {
-            if (plan.idxLiveRegister == null) {
-                throw new IOException("missing idxLiveRegister");
-            }
-            int idxRegNum = X64.regNumber(plan.idxLiveRegister.getName());
-            if (idxRegNum < 0 || idxRegNum == X64.RSP) {
-                throw new IOException("unsupported idxLiveRegister");
-            }
-            if (plan.scale != 1 && plan.scale != 2 && plan.scale != 4 && plan.scale != 8) {
-                throw new IOException("unsupported scale");
-            }
-            ScratchChoice scratch = X64Shellcode.chooseScratchForIndex(idxRegNum);
-            if (!scratch.ok) {
-                throw new IOException("cannot select scratch register");
-            }
-            shellcode = X64Shellcode.buildIndex(shellVaddr, freeVaddr, resumeVaddr, plan.globalBaseAddress, idxRegNum, plan.scale, scratch.regNum);
-        }
+        long instanceId = PatchChainManager.patchInstanceId(plan);
 
         try (FileChannel ch = FileChannel.open(dst, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
-            if ((long) injectOffInEh + (long) shellcode.length > ehFrame.size) {
-                throw new IOException("shellcode placement out of .eh_frame bounds");
-            }
-
-            // (1) Inject shellcode into .eh_frame.
-            ch.write(ByteBuffer.wrap(shellcode), shellFileOffBySection);
-
-            // (2) Modify the PT_LOAD flags that map .eh_frame to RX (PF_R | PF_X, no PF_W).
+            // Ensure .eh_frame PT_LOAD is RX (PF_R | PF_X, no PF_W).
             int newFlags = (load.flags | ProgramHeader.PF_R | ProgramHeader.PF_X) & ~ProgramHeader.PF_W;
             ByteBuffer flagsBuf = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN);
             flagsBuf.putInt(newFlags).flip();
             ch.write(flagsBuf, load.flagsFieldFileOffset());
 
-            // (3) Overwrite original call with a rel32 jmp to the injected shellcode.
-            // We overwrite the full instruction length with: E9 <rel32> [NOP...]
-            int hookLen = plan.hookInstructionLength;
-            if (hookLen < 5) {
-                throw new IOException("hook instruction too short");
+            if (mergedGlobalPtr) {
+                applyMergedGlobalPtrClear(ch, elf, ehFrame, arenaBounds, load, freeVaddr, plan);
+            } else if (plan.kind == PatchPlan.Kind.FREE_SLOT_CLEAR && plan.mode == PatchPlan.StoreClearMode.BY_GLOBAL_PTR) {
+                // Direct single-entry stub (no chain) for GLOBAL_PTR clears.
+                EhFramePatchArena.AllocResult body = EhFramePatchArena.append(ch, ehFrame, arenaBounds, instanceId,
+                        new EhFramePatchArena.PayloadBuilder() {
+                            @Override
+                            public int size() {
+                                return X64Shellcode.buildGlobalPtr(0, 0, 0, 0).length;
+                            }
+
+                            @Override
+                            public byte[] build(long shellVaddr) throws IOException {
+                                return X64Shellcode.buildGlobalPtr(shellVaddr, freeVaddr, resumeVaddr, plan.globalPtrElfVaddr);
+                            }
+                        });
+
+                patchHookToJmp(ch, elf, hookVaddr, plan.hookInstructionLength, body.codeVa);
+            } else {
+                PatchChainManager mgr = PatchChainManager.forPath(dst);
+                PatchChainManager.ChainState chain = mgr.ensureChain(ch, elf, ehFrame, load, hookVaddr, resumeVaddr,
+                        plan.hookInstructionLength);
+
+                EhFramePatchArena.AllocResult body = EhFramePatchArena.append(ch, ehFrame, arenaBounds, instanceId,
+                        new EhFramePatchArena.PayloadBuilder() {
+                            @Override
+                            public int size() {
+                                return plan.shellcodeSizeBytes;
+                            }
+
+                            @Override
+                            public byte[] build(long shellVaddr) throws IOException {
+                                if (plan.mode == PatchPlan.StoreClearMode.BY_BASE_OFFSET) {
+                                    if (plan.storeBaseRegister == null) {
+                                        throw new IOException("missing storeBaseRegister");
+                                    }
+                                    int storeBaseNum = X64.regNumber(plan.storeBaseRegister.getName());
+                                    if (storeBaseNum < 0 || storeBaseNum == X64.RSP) {
+                                        throw new IOException("unsupported storeBaseRegister");
+                                    }
+                                    if (storeBaseNum == X64Shellcode.SCRATCH_R11) {
+                                        throw new IOException("storeBaseRegister conflicts with r11 scratch");
+                                    }
+                                    return X64Shellcode.buildBaseOffsetChained(shellVaddr, freeVaddr, storeBaseNum,
+                                            plan.storeSymbolElfVaddr);
+                                }
+                                if (plan.mode == PatchPlan.StoreClearMode.BY_GLOBAL_PTR) {
+                                    if (plan.clearWidthBytes != 8) {
+                                        throw new IOException("unsupported clearWidthBytes");
+                                    }
+                                    return X64Shellcode.buildGlobalPtrChained(shellVaddr, freeVaddr, plan.globalPtrElfVaddr);
+                                }
+                                if (plan.mode == PatchPlan.StoreClearMode.BY_STACK_INDEX) {
+                                    if (plan.idxWidthBits != 32) {
+                                        throw new IOException("unsupported idxWidthBits");
+                                    }
+                                    return X64Shellcode.buildStackIndexChained(shellVaddr, freeVaddr, plan.rbpDisp,
+                                            plan.scale, plan.baseSymbolElfVaddr);
+                                }
+
+                                if (plan.idxLiveRegister == null) {
+                                    throw new IOException("missing idxLiveRegister");
+                                }
+                                int idxRegNum = X64.regNumber(plan.idxLiveRegister.getName());
+                                if (idxRegNum < 0 || idxRegNum == X64.RSP) {
+                                    throw new IOException("unsupported idxLiveRegister");
+                                }
+                                ScratchChoice scratch = X64Shellcode.chooseScratchForIndex(idxRegNum);
+                                if (!scratch.ok) {
+                                    throw new IOException("cannot select scratch register");
+                                }
+                                return X64Shellcode.buildIndexChained(shellVaddr, freeVaddr, plan.globalBaseAddress,
+                                        idxRegNum, plan.scale, scratch.regNum);
+                            }
+                        });
+
+                mgr.appendPatch(ch, elf, ehFrame, chain, instanceId, body.codeVa, body.codeSize);
             }
-            byte[] jmp = X64.jmpRel32(hookVaddr, shellVaddr);
-            ByteBuffer patchBuf = ByteBuffer.allocate(hookLen);
-            patchBuf.put(jmp);
-            for (int i = 5; i < hookLen; i++) {
-                patchBuf.put((byte) 0x90);
-            }
-            patchBuf.flip();
-            ch.write(patchBuf, hookFileOff);
         }
 
         return dst.toFile();
+    }
+
+    private static void applyMergedGlobalPtrClear(FileChannel ch,
+                                                  ElfBinary elf,
+                                                  ElfBinary.Section ehFrame,
+                                                  EhFramePatchArena.ArenaBounds bounds,
+                                                  ProgramHeader ehFrameLoad,
+                                                  long freeVaddr,
+                                                  PatchPlan mergedPlan) throws IOException {
+        PatchPlan[] cands = mergedPlan.mergedCandidates;
+        if (cands == null || cands.length < 2) {
+            throw new IOException("missing mergedCandidates");
+        }
+
+        // Validate all candidates up-front (fail-closed).
+        for (PatchPlan p : cands) {
+            if (p == null) {
+                throw new IOException("null merged candidate");
+            }
+            if (p.kind != PatchPlan.Kind.FREE_SLOT_CLEAR || p.mode != PatchPlan.StoreClearMode.BY_GLOBAL_PTR || p.clearWidthBytes != 8) {
+                throw new IOException("unsupported merged candidate");
+            }
+            if (p.freeElfVaddr != mergedPlan.freeElfVaddr) {
+                throw new IOException("merged free target mismatch");
+            }
+            if (p.hookInstructionLength < 5) {
+                throw new IOException("hook instruction too short");
+            }
+        }
+
+        final int stubLen = X64Shellcode.buildGlobalPtr(0, 0, 0, 0).length;
+        final int payloadSize = stubLen * cands.length;
+
+        long instanceId = PatchChainManager.patchInstanceId(mergedPlan);
+        EhFramePatchArena.AllocResult entry = EhFramePatchArena.append(ch, ehFrame, bounds, instanceId,
+                new EhFramePatchArena.PayloadBuilder() {
+                    @Override
+                    public int size() {
+                        return payloadSize;
+                    }
+
+                    @Override
+                    public byte[] build(long shellVaddr) throws IOException {
+                        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(payloadSize);
+                        for (int i = 0; i < cands.length; i++) {
+                            PatchPlan p = cands[i];
+                            long stubVaddr = shellVaddr + out.size();
+                            byte[] stub = X64Shellcode.buildGlobalPtr(stubVaddr, freeVaddr, p.resumeElfVaddr, p.globalPtrElfVaddr);
+                            out.write(stub);
+                        }
+                        return out.toByteArray();
+                    }
+                });
+
+        // Patch each hook to jump to its stub entry point within the merged payload.
+        for (int i = 0; i < cands.length; i++) {
+            PatchPlan p = cands[i];
+            long target = entry.codeVa + (long) i * (long) stubLen;
+            patchHookToJmp(ch, elf, p.hookElfVaddr, p.hookInstructionLength, target);
+        }
+
+        if (DebugFlags.PATCH_DEBUG) {
+            System.err.println("[apply][merge] mergedCandidates=" + cands.length +
+                    " entryVa=0x" + Long.toHexString(entry.codeVa) +
+                    " payloadSize=" + payloadSize);
+        }
+    }
+
+    private static void patchHookToJmp(FileChannel ch,
+                                       ElfBinary elf,
+                                       long hookElfVaddr,
+                                       int hookLen,
+                                       long targetElfVaddr) throws IOException {
+        if (hookLen < 5) {
+            throw new IOException("hook instruction too short");
+        }
+        long hookOff = mapVaddrToFileOffset(elf, hookElfVaddr);
+        byte[] jmp = PatchChainManager.jmpRel32(hookElfVaddr, targetElfVaddr);
+        ByteBuffer patchBuf = ByteBuffer.allocate(hookLen);
+        patchBuf.put(jmp);
+        for (int i = 5; i < hookLen; i++) {
+            patchBuf.put((byte) 0x90);
+        }
+        patchBuf.flip();
+        ch.write(patchBuf, hookOff);
+    }
+
+    private static long mapVaddrToFileOffset(ElfBinary elf, long vaddr) throws IOException {
+        ProgramHeader seg = elf.findLoadSegmentContainingVaddr(vaddr);
+        if (seg == null) {
+            throw new IOException("missing PT_LOAD for vaddr");
+        }
+        return seg.mapVaddrToFileOffset(vaddr);
     }
 
     /**
@@ -1249,6 +1825,7 @@ public final class FreeCallAutoPatcher {
      * <p>Conservative: only accepts address expressions that simplify to {@code reg + const},
      * and requires {@code const == expectedGlobalBaseAddress} to avoid clearing the wrong slot.
      */
+    @SuppressWarnings("unused")
     private static BaseOffsetCandidate deriveStoreBaseOffset(Program program,
                                                              PcodeOpAST callOp,
                                                              Register idxExprRegister,
@@ -1554,6 +2131,7 @@ public final class FreeCallAutoPatcher {
         java.util.ArrayList<Varnode> regs = new java.util.ArrayList<>(2);
     }
 
+    @SuppressWarnings("unused")
     private static RegPlusConst parseRegPlusConst(Program program, Varnode vn, java.util.Set<Varnode> seen) {
         if (vn == null || program == null || !seen.add(vn)) {
             return RegPlusConst.fail();
@@ -2724,6 +3302,7 @@ public final class FreeCallAutoPatcher {
         final boolean ok;
         final Register reg;
         final String proof;
+        @SuppressWarnings("unused")
         final int opIndex;
 
         private ScaledAddendProof(boolean ok, Register reg, String proof, int opIndex) {
@@ -2843,6 +3422,7 @@ public final class FreeCallAutoPatcher {
         return attempt;
     }
 
+    @SuppressWarnings("unused")
     private static void printEhFrameScan(EhFrameScan scan) {
         if (scan == null) {
             return;
@@ -2867,6 +3447,7 @@ public final class FreeCallAutoPatcher {
         }
     }
 
+    @SuppressWarnings("unused")
     private static EhFrameScan scanEhFramePaddingDebug(byte[] ehFrameBytes, int needed) {
         EhFrameScan scan = new EhFrameScan();
         scan.needed = needed;
@@ -2985,6 +3566,7 @@ public final class FreeCallAutoPatcher {
         return program.getRegister(cursor.getName());
     }
 
+    @SuppressWarnings("unused")
     private static int selectEhFramePadding(byte[] ehFrameBytes, int needed) {
         if (ehFrameBytes == null || needed <= 0) {
             return -1;
@@ -3015,15 +3597,6 @@ public final class FreeCallAutoPatcher {
         }
         int mask = align - 1;
         return (v + mask) & ~mask;
-    }
-
-    private static byte[] readFully(FileChannel ch, long offset, int size) throws IOException {
-        ByteBuffer buf = ByteBuffer.allocate(size);
-        int read = ch.read(buf, offset);
-        if (read != size) {
-            throw new IOException("short read");
-        }
-        return buf.array();
     }
 
     /**
@@ -3125,6 +3698,7 @@ public final class FreeCallAutoPatcher {
             return delta >= Integer.MIN_VALUE && delta <= Integer.MAX_VALUE;
         }
 
+        @SuppressWarnings("unused")
         static byte[] jmpRel32(long fromInsnAddr, long toAddr) throws IOException {
             if (!fitsRel32(fromInsnAddr, toAddr, 5)) {
                 throw new IOException("jmp rel32 out of range");
@@ -3156,15 +3730,15 @@ public final class FreeCallAutoPatcher {
      * call free_target
      *
      * mov  idx, [rsp+8]   ; restore idx (free may clobber caller-saved regs)
-     * mov  r11, [rip+LIT] ; load GLOBAL_BASE (RIP-relative)
+    * lea  r11, [rip+disp32] ; r11 = &GLOBAL_BASE (PIE/ASLR safe)
      * mov  qword [r11 + idx*scale], 0
      *
      * pop  rax
      * pop  idx
      * jmp  resume
-     * LIT: dq GLOBAL_BASE
      * </pre>
      */
+    @SuppressWarnings("unused")
     private static final class X64Shellcode {
         static int sizeIndex(int idxReg, int scale, int scratchReg) {
             return buildIndex(0, 0, 0, 0, idxReg, scale, scratchReg).length;
@@ -3176,6 +3750,14 @@ public final class FreeCallAutoPatcher {
 
         static int jmpSiteOffsetIndex(int idxReg, int scale, int scratchReg) {
             return indexOfOpcode(buildIndex(0, 0, 0, 0, idxReg, scale, scratchReg), (byte) 0xE9);
+        }
+
+        static int sizeIndexChained(int idxReg, int scale, int scratchReg) {
+            return buildIndexChained(0, 0, 0, idxReg, scale, scratchReg).length;
+        }
+
+        static int callSiteOffsetIndexChained(int idxReg, int scale, int scratchReg) {
+            return indexOfOpcode(buildIndexChained(0, 0, 0, idxReg, scale, scratchReg), (byte) 0xE8);
         }
 
         static ScratchChoice chooseScratchForIndex(int idxReg) {
@@ -3204,12 +3786,20 @@ public final class FreeCallAutoPatcher {
             // mov idx, [rsp+8]  (restore idx from stack without popping)
             emitMovRegFromRspDisp8(out, idxReg, 8);
 
-            // mov scratch, [rip+disp32] (loads literal address)
-            int movRipOff = out.size();
-            emitMovRegFromRipDisp32(out, scratchReg, 0); // placeholder disp32
+            int memScale = scale;
+            if (memScale != 1 && memScale != 2 && memScale != 4 && memScale != 8) {
+                // x86-64 SIB scale supports only 1/2/4/8.
+                // For arbitrary strides, pre-multiply the index register and then address with scale=1.
+                emitImulRegImm32(out, idxReg, idxReg, memScale);
+                memScale = 1;
+            }
+
+            // lea scratch, [rip+disp32] (PIE/ASLR safe)
+            int leaRipOff = out.size();
+            emitLeaRegRipDisp32(out, scratchReg, 0); // placeholder disp32
 
             // mov qword ptr [scratch + idx*scale], 0
-            emitMovMemBaseIndexImm32(out, scratchReg, idxReg, scale, 0);
+            emitMovMemBaseIndexImm32(out, scratchReg, idxReg, memScale, 0);
 
             // pop rax
             emitPopReg(out, X64.RAX);
@@ -3221,10 +3811,6 @@ public final class FreeCallAutoPatcher {
             out.put((byte) 0xE9);
             out.putIntLE(0); // placeholder
 
-            // literal: dq globalBaseAddr (target for mov scratch, [rip+disp32])
-            int litOff = out.size();
-            out.putLongLE(globalBaseAddr);
-
             // Patch relocations (if addresses are non-zero).
             if (shellVaddr != 0 && freeTargetVaddr != 0) {
                 patchRel32(out, callOff + 1, shellVaddr + callOff, 5, freeTargetVaddr);
@@ -3233,15 +3819,72 @@ public final class FreeCallAutoPatcher {
                 patchRel32(out, jmpOff + 1, shellVaddr + jmpOff, 5, resumeVaddr);
             }
             if (shellVaddr != 0) {
-                // mov scratch, [rip+disp32] uses RIP of next instruction after the disp32.
-                int movLen = 7; // rex + 8B + modrm + disp32
-                long next = shellVaddr + movRipOff + movLen;
-                long litAddr = shellVaddr + litOff;
-                long delta = litAddr - next;
+                // lea scratch, [rip+disp32] uses RIP of next instruction after the disp32.
+                int leaLen = 7; // rex + 8D + modrm + disp32
+                long next = shellVaddr + leaRipOff + leaLen;
+                long delta = globalBaseAddr - next;
                 if (delta < Integer.MIN_VALUE || delta > Integer.MAX_VALUE) {
-                    throw new IllegalArgumentException("literal out of rel32 range");
+                    throw new IllegalArgumentException("rip disp32 out of range");
                 }
-                out.patchIntLE(movRipOff + 3, (int) delta);
+                out.patchIntLE(leaRipOff + 3, (int) delta);
+            }
+
+            return out.toByteArray();
+        }
+
+        static byte[] buildIndexChained(long shellVaddr,
+                                        long freeTargetVaddr,
+                                        long globalBaseAddr,
+                                        int idxReg,
+                                        int scale,
+                                        int scratchReg) {
+            ByteArray out = new ByteArray(80);
+
+            // push idx
+            emitPushReg(out, idxReg);
+            // push rax (alignment padding + preserve rax value)
+            emitPushReg(out, X64.RAX);
+
+            // call free_target (rel32)
+            int callOff = out.size();
+            out.put((byte) 0xE8);
+            out.putIntLE(0); // placeholder
+
+            // mov idx, [rsp+8]  (restore idx from stack without popping)
+            emitMovRegFromRspDisp8(out, idxReg, 8);
+
+            int memScale = scale;
+            if (memScale != 1 && memScale != 2 && memScale != 4 && memScale != 8) {
+                emitImulRegImm32(out, idxReg, idxReg, memScale);
+                memScale = 1;
+            }
+
+            // lea scratch, [rip+disp32] (PIE/ASLR safe)
+            int leaRipOff = out.size();
+            emitLeaRegRipDisp32(out, scratchReg, 0); // placeholder disp32
+
+            // mov qword ptr [scratch + idx*scale], 0
+            emitMovMemBaseIndexImm32(out, scratchReg, idxReg, memScale, 0);
+
+            // pop rax
+            emitPopReg(out, X64.RAX);
+            // pop idx
+            emitPopReg(out, idxReg);
+
+            // return to dispatcher
+            out.put((byte) 0xC3);
+
+            if (shellVaddr != 0 && freeTargetVaddr != 0) {
+                patchRel32(out, callOff + 1, shellVaddr + callOff, 5, freeTargetVaddr);
+            }
+            if (shellVaddr != 0) {
+                int leaLen = 7;
+                long next = shellVaddr + leaRipOff + leaLen;
+                long delta = globalBaseAddr - next;
+                if (delta < Integer.MIN_VALUE || delta > Integer.MAX_VALUE) {
+                    throw new IllegalArgumentException("rip disp32 out of range");
+                }
+                out.patchIntLE(leaRipOff + 3, (int) delta);
             }
 
             return out.toByteArray();
@@ -3259,6 +3902,14 @@ public final class FreeCallAutoPatcher {
 
         static int jmpSiteOffsetBaseOffset(int storeBaseReg) {
             return indexOfOpcode(buildBaseOffset(0, 0, 0, storeBaseReg, 0), (byte) 0xE9);
+        }
+
+        static int sizeBaseOffsetChained(int storeBaseReg) {
+            return buildBaseOffsetChained(0, 0, storeBaseReg, 0).length;
+        }
+
+        static int callSiteOffsetBaseOffsetChained(int storeBaseReg) {
+            return indexOfOpcode(buildBaseOffsetChained(0, 0, storeBaseReg, 0), (byte) 0xE8);
         }
 
         static int computeRipDisp32ForBaseSymbol(long shellVaddr, long storeSymbolElfVaddr, int storeBaseReg) {
@@ -3338,6 +3989,59 @@ public final class FreeCallAutoPatcher {
             return out.toByteArray();
         }
 
+        static byte[] buildBaseOffsetChained(long shellVaddr,
+                                             long freeTargetVaddr,
+                                             int storeBaseReg,
+                                             long storeSymbolElfVaddr) {
+            if (storeBaseReg == SCRATCH_R11) {
+                throw new IllegalArgumentException("storeBaseReg conflicts with r11");
+            }
+            ByteArray out = new ByteArray(96);
+
+            // push storeBaseReg (free may clobber caller-saved registers)
+            emitPushReg(out, storeBaseReg);
+            // push rax (alignment padding + preserve rax value)
+            emitPushReg(out, X64.RAX);
+
+            // call free_target (rel32)
+            int callOff = out.size();
+            out.put((byte) 0xE8);
+            out.putIntLE(0); // placeholder
+
+            // mov storeBaseReg, [rsp+8]
+            emitMovRegFromRspDisp8(out, storeBaseReg, 8);
+
+            // lea r11, [rip+disp32]
+            int leaOff = out.size();
+            emitLeaRegRipDisp32(out, SCRATCH_R11, 0); // placeholder
+
+            // mov qword ptr [storeBaseReg + r11], 0
+            emitMovMemBaseIndexImm32(out, storeBaseReg, SCRATCH_R11, 1, 0);
+
+            // pop rax
+            emitPopReg(out, X64.RAX);
+            // pop storeBaseReg
+            emitPopReg(out, storeBaseReg);
+
+            // return to dispatcher
+            out.put((byte) 0xC3);
+
+            if (shellVaddr != 0 && freeTargetVaddr != 0) {
+                patchRel32(out, callOff + 1, shellVaddr + callOff, 5, freeTargetVaddr);
+            }
+            if (shellVaddr != 0) {
+                int leaLen = 7;
+                long next = shellVaddr + (long) leaOff + (long) leaLen;
+                long delta = storeSymbolElfVaddr - next;
+                if (delta < Integer.MIN_VALUE || delta > Integer.MAX_VALUE) {
+                    throw new IllegalArgumentException("rip disp32 out of range");
+                }
+                out.patchIntLE(leaOff + 3, (int) delta);
+            }
+
+            return out.toByteArray();
+        }
+
         static int sizeGlobalPtr() {
             return buildGlobalPtr(0, 0, 0, 0).length;
         }
@@ -3348,6 +4052,14 @@ public final class FreeCallAutoPatcher {
 
         static int jmpSiteOffsetGlobalPtr() {
             return indexOfOpcode(buildGlobalPtr(0, 0, 0, 0), (byte) 0xE9);
+        }
+
+        static int sizeGlobalPtrChained() {
+            return buildGlobalPtrChained(0, 0, 0).length;
+        }
+
+        static int callSiteOffsetGlobalPtrChained() {
+            return indexOfOpcode(buildGlobalPtrChained(0, 0, 0), (byte) 0xE8);
         }
 
         static int computeRipDisp32ForGlobalPtr(long shellVaddr, long globalPtrElfVaddr) {
@@ -3397,6 +4109,48 @@ public final class FreeCallAutoPatcher {
             }
             if (shellVaddr != 0 && resumeVaddr != 0) {
                 patchRel32(out, jmpOff + 1, shellVaddr + jmpOff, 5, resumeVaddr);
+            }
+            if (shellVaddr != 0) {
+                int leaLen = 7;
+                long next = shellVaddr + (long) leaOff + (long) leaLen;
+                long delta = globalPtrElfVaddr - next;
+                if (delta < Integer.MIN_VALUE || delta > Integer.MAX_VALUE) {
+                    throw new IllegalArgumentException("rip disp32 out of range");
+                }
+                out.patchIntLE(leaOff + 3, (int) delta);
+            }
+
+            return out.toByteArray();
+        }
+
+        static byte[] buildGlobalPtrChained(long shellVaddr,
+                                            long freeTargetVaddr,
+                                            long globalPtrElfVaddr) {
+            ByteArray out = new ByteArray(64);
+
+            // Preserve stack alignment: 16 bytes pushed prior to call.
+            emitPushReg(out, SCRATCH_R11); // save r11 (also used as scratch)
+            emitPushReg(out, X64.RAX);     // padding + preserve rax
+
+            int callOff = out.size();
+            out.put((byte) 0xE8);
+            out.putIntLE(0); // placeholder
+
+            // lea r11, [rip+disp32]  ; r11 = &global_ptr (PIE/ASLR safe)
+            int leaOff = out.size();
+            emitLeaRegRipDisp32(out, SCRATCH_R11, 0); // placeholder
+
+            // mov qword ptr [r11], 0
+            emitMovMemBaseImm32(out, SCRATCH_R11, 0);
+
+            emitPopReg(out, X64.RAX);
+            emitPopReg(out, SCRATCH_R11);
+
+            // return to dispatcher
+            out.put((byte) 0xC3);
+
+            if (shellVaddr != 0 && freeTargetVaddr != 0) {
+                patchRel32(out, callOff + 1, shellVaddr + callOff, 5, freeTargetVaddr);
             }
             if (shellVaddr != 0) {
                 int leaLen = 7;
@@ -3525,6 +4279,24 @@ public final class FreeCallAutoPatcher {
             out.put((byte) (0xC0 | ((srcReg & 7) << 3) | (dstReg & 7)));
         }
 
+        private static void emitImulRegImm32(ByteArray out, int dstReg, int srcReg, int imm32) {
+            // imul r64, r/m64, imm32 => REX.W + 69 /r imm32
+            if ((dstReg & 7) == X64.RSP || (srcReg & 7) == X64.RSP) {
+                throw new IllegalArgumentException("rsp cannot be used in imul");
+            }
+            byte rex = 0x48; // REX.W
+            if (dstReg >= 8) {
+                rex |= 0x04; // REX.R
+            }
+            if (srcReg >= 8) {
+                rex |= 0x01; // REX.B
+            }
+            out.put(rex);
+            out.put((byte) 0x69);
+            out.put((byte) (0xC0 | ((dstReg & 7) << 3) | (srcReg & 7)));
+            out.putIntLE(imm32);
+        }
+
         private static void emitMovMemBaseDisp32Imm32(ByteArray out, int baseReg, int disp32, int imm32) {
             // mov qword ptr [baseReg + disp32], imm32 (sign-extended) => REX.W C7 /0
             if ((baseReg & 7) == X64.RSP) {
@@ -3620,6 +4392,14 @@ public final class FreeCallAutoPatcher {
             return indexOfOpcode(buildStackIndex(0, 0, 0, rbpDisp, scale, 0), (byte) 0xE9);
         }
 
+        static int sizeStackIndexChained(int scale, int rbpDisp) {
+            return buildStackIndexChained(0, 0, rbpDisp, scale, 0).length;
+        }
+
+        static int callSiteOffsetStackIndexChained(int scale, int rbpDisp) {
+            return indexOfOpcode(buildStackIndexChained(0, 0, rbpDisp, scale, 0), (byte) 0xE8);
+        }
+
         static int computeRipDisp32ForStackIndexBase(long shellVaddr, long baseSymbolElfVaddr, int scale, int rbpDisp) {
             int leaOff = leaRipOffsetInStackIndex(scale, rbpDisp);
             if (leaOff < 0) {
@@ -3640,9 +4420,6 @@ public final class FreeCallAutoPatcher {
                                       int rbpDisp,
                                       int scale,
                                       long baseSymbolElfVaddr) {
-            if (scale != 1 && scale != 2 && scale != 4 && scale != 8) {
-                throw new IllegalArgumentException("unsupported scale");
-            }
             ByteArray out = new ByteArray(96);
 
             // Preserve stack alignment: 16 bytes pushed prior to call.
@@ -3657,12 +4434,18 @@ public final class FreeCallAutoPatcher {
             emitMovEaxFromRbpDisp(out, rbpDisp);
             emitCdqe(out);
 
+            int memScale = scale;
+            if (memScale != 1 && memScale != 2 && memScale != 4 && memScale != 8) {
+                emitImulRegImm32(out, X64.RAX, X64.RAX, memScale);
+                memScale = 1;
+            }
+
             // lea r11, [rip+disp32]  ; r11 = &baseSymbol
             int leaOff = out.size();
             emitLeaRegRipDisp32(out, SCRATCH_R11, 0); // placeholder
 
             // mov qword ptr [r11 + rax*scale], 0
-            emitMovMemBaseIndexImm32(out, SCRATCH_R11, X64.RAX, scale, 0);
+            emitMovMemBaseIndexImm32(out, SCRATCH_R11, X64.RAX, memScale, 0);
 
             emitPopReg(out, X64.RAX);
             emitPopReg(out, X64.R11);
@@ -3676,6 +4459,57 @@ public final class FreeCallAutoPatcher {
             }
             if (shellVaddr != 0 && resumeVaddr != 0) {
                 patchRel32(out, jmpOff + 1, shellVaddr + jmpOff, 5, resumeVaddr);
+            }
+            if (shellVaddr != 0) {
+                int leaLen = 7;
+                long next = shellVaddr + (long) leaOff + (long) leaLen;
+                long delta = baseSymbolElfVaddr - next;
+                if (delta < Integer.MIN_VALUE || delta > Integer.MAX_VALUE) {
+                    throw new IllegalArgumentException("rip disp32 out of range");
+                }
+                out.patchIntLE(leaOff + 3, (int) delta);
+            }
+
+            return out.toByteArray();
+        }
+
+        static byte[] buildStackIndexChained(long shellVaddr,
+                                             long freeTargetVaddr,
+                                             int rbpDisp,
+                                             int scale,
+                                             long baseSymbolElfVaddr) {
+            ByteArray out = new ByteArray(96);
+
+            // Preserve stack alignment: 16 bytes pushed prior to call.
+            emitPushReg(out, X64.R11);
+            emitPushReg(out, X64.RAX);
+
+            int callOff = out.size();
+            out.put((byte) 0xE8);
+            out.putIntLE(0); // placeholder
+
+            emitMovEaxFromRbpDisp(out, rbpDisp);
+            emitCdqe(out);
+
+            int memScale = scale;
+            if (memScale != 1 && memScale != 2 && memScale != 4 && memScale != 8) {
+                emitImulRegImm32(out, X64.RAX, X64.RAX, memScale);
+                memScale = 1;
+            }
+
+            int leaOff = out.size();
+            emitLeaRegRipDisp32(out, SCRATCH_R11, 0); // placeholder
+
+            emitMovMemBaseIndexImm32(out, SCRATCH_R11, X64.RAX, memScale, 0);
+
+            emitPopReg(out, X64.RAX);
+            emitPopReg(out, X64.R11);
+
+            // return to dispatcher
+            out.put((byte) 0xC3);
+
+            if (shellVaddr != 0 && freeTargetVaddr != 0) {
+                patchRel32(out, callOff + 1, shellVaddr + callOff, 5, freeTargetVaddr);
             }
             if (shellVaddr != 0) {
                 int leaLen = 7;
@@ -3753,13 +4587,6 @@ public final class FreeCallAutoPatcher {
             buf[size++] = (byte) ((v >>> 8) & 0xff);
             buf[size++] = (byte) ((v >>> 16) & 0xff);
             buf[size++] = (byte) ((v >>> 24) & 0xff);
-        }
-
-        void putLongLE(long v) {
-            ensure(8);
-            for (int i = 0; i < 8; i++) {
-                buf[size++] = (byte) ((v >>> (8 * i)) & 0xff);
-            }
         }
 
         void patchIntLE(int off, int v) {

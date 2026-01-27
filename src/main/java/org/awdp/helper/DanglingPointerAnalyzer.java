@@ -28,6 +28,11 @@ public class DanglingPointerAnalyzer {
     private final PointerSliceAnalyzer sliceAnalyzer;
     private final Register returnRegister;
     private final DisplayFormatter formatter;
+    
+    // P4: Enhanced stride/storage analysis components (FACT + DECISION layers)
+    private final AddressStrideExtractor strideExtractor;
+    private final StorageRegionClassifier regionClassifier;
+    private final DanglingNullificationEligibility eligibility;
 
     public DanglingPointerAnalyzer(Program program, PointerSliceAnalyzer sliceAnalyzer) {
         this(program, sliceAnalyzer, null);
@@ -38,6 +43,11 @@ public class DanglingPointerAnalyzer {
         this.sliceAnalyzer = sliceAnalyzer;
         this.returnRegister = program.getRegister("RAX");
         this.formatter = formatter;
+        
+        // P4: Initialize enhanced analysis components
+        this.strideExtractor = new AddressStrideExtractor(program);
+        this.regionClassifier = new StorageRegionClassifier(program);
+        this.eligibility = new DanglingNullificationEligibility();
     }
 
     public ResultModel.Finding analyze(FreeCallLocator.FreeCallSite site, TaskMonitor monitor) throws CancelledException {
@@ -89,12 +99,116 @@ public class DanglingPointerAnalyzer {
         }
         Function func = site.function;
         String section = resolveSectionName(freeAddr);
+        
+        // P4: Enhanced stride and storage analysis (FACT layer)
+        AddressStrideExtractor.StrideResult strideResult = strideExtractor.extractStride(storage, site.callOp);
+        StorageRegionClassifier.RegionResult regionResult = regionClassifier.classify(storage, site.callOp, site.highFunction);
+        
+        // P4: Eligibility determination (DECISION layer)
+        DanglingNullificationEligibility.EligibilityResult eligibilityResult = 
+            eligibility.determineEligibility(strideResult, regionResult, escaped, nullified);
+        
         if (formatter != null) {
             String fn = formatter.formatFunctionName(func);
             String fa = formatter.formatFreeAddress(freeAddr);
-            return new ResultModel.Finding(fn, fa, section, storage, nullified, escaped, danglingSlot);
+            ResultModel.Finding f = new ResultModel.Finding(fn, fa, section, storage, nullified, escaped, danglingSlot);
+            
+            // P4: Enhanced DanglingPointerDetails with stride + region + eligibility
+            f.details = new DanglingPointerDetails(
+                    freeAddr != null ? freeAddr.getOffset() : 0L,
+                    mapStorageKind(storage),
+                    escaped,
+                    strideResult.stride,
+                    strideResult.derivation.name(),
+                    strideResult.isConstant,
+                    regionResult.type.name(),
+                    regionResult.evidence,
+                    eligibilityResult.level.name(),
+                    eligibilityResult.reason,
+                    eligibilityResult.canPatch);
+            
+            // P3(V2) evidence (additive; not serialized; not used for logic).
+            f.confidence = "CONFIRMED";
+            long off = freeAddr != null ? freeAddr.getOffset() : -1L;
+            f.addEvidence(new CallsiteEvidence("free", off, new EvidenceOrigin("instruction", off, "free callsite")));
+            
+            // P4: Add stride evidence
+            if (strideResult.isConstant) {
+                f.addEvidence(new HeuristicEvidence("stride_constant", 
+                    "stride=" + strideResult.stride + " from " + strideResult.derivation,
+                    new EvidenceOrigin("stride_analysis", strideResult.derivationAddress, strideResult.derivationNote)));
+            } else {
+                f.addEvidence(new HeuristicEvidence("stride_non_constant",
+                    "stride not constant: " + strideResult.derivationNote,
+                    new EvidenceOrigin("stride_analysis", strideResult.derivationAddress, "non-constant")));
+            }
+            
+            // P4: Add storage region evidence
+            f.addEvidence(new HeuristicEvidence("storage_region",
+                "region=" + regionResult.type + ": " + regionResult.evidence,
+                new EvidenceOrigin("storage_classification", -1, regionResult.evidence)));
+            
+            // P4: Add eligibility decision evidence
+            f.addEvidence(new HeuristicEvidence("nullification_eligibility",
+                "level=" + eligibilityResult.level + ": " + eligibilityResult.reason,
+                new EvidenceOrigin("eligibility_decision", -1, eligibilityResult.explanation)));
+            
+            return f;
         }
-        return new ResultModel.Finding(func.getName(), freeAddr, section, storage, nullified, escaped, danglingSlot);
+        ResultModel.Finding f = new ResultModel.Finding(func.getName(), freeAddr, section, storage, nullified, escaped, danglingSlot);
+        
+        // P4: Enhanced DanglingPointerDetails with stride + region + eligibility
+        f.details = new DanglingPointerDetails(
+                freeAddr != null ? freeAddr.getOffset() : 0L,
+                mapStorageKind(storage),
+                escaped,
+                strideResult.stride,
+                strideResult.derivation.name(),
+                strideResult.isConstant,
+                regionResult.type.name(),
+                regionResult.evidence,
+                eligibilityResult.level.name(),
+                eligibilityResult.reason,
+                eligibilityResult.canPatch);
+        
+        // P3(V2) evidence (additive; not serialized; not used for logic).
+        f.confidence = "CONFIRMED";
+        long off = freeAddr != null ? freeAddr.getOffset() : -1L;
+        f.addEvidence(new CallsiteEvidence("free", off, new EvidenceOrigin("instruction", off, "free callsite")));
+        
+        // P4: Add stride evidence (non-formatter path)
+        if (strideResult.isConstant) {
+            f.addEvidence(new HeuristicEvidence("stride_constant", 
+                "stride=" + strideResult.stride + " from " + strideResult.derivation,
+                new EvidenceOrigin("stride_analysis", strideResult.derivationAddress, strideResult.derivationNote)));
+        } else {
+            f.addEvidence(new HeuristicEvidence("stride_non_constant",
+                "stride not constant: " + strideResult.derivationNote,
+                new EvidenceOrigin("stride_analysis", strideResult.derivationAddress, "non-constant")));
+        }
+        
+        // P4: Add storage region evidence (non-formatter path)
+        f.addEvidence(new HeuristicEvidence("storage_region",
+            "region=" + regionResult.type + ": " + regionResult.evidence,
+            new EvidenceOrigin("storage_classification", -1, regionResult.evidence)));
+        
+        // P4: Add eligibility decision evidence (non-formatter path)
+        f.addEvidence(new HeuristicEvidence("nullification_eligibility",
+            "level=" + eligibilityResult.level + ": " + eligibilityResult.reason,
+            new EvidenceOrigin("eligibility_decision", -1, eligibilityResult.explanation)));
+        
+        return f;
+    }
+
+    private static String mapStorageKind(StorageLocation storage) {
+        StorageLocation.Kind k = storage != null ? storage.getKind() : StorageLocation.Kind.UNKNOWN;
+        if (k == StorageLocation.Kind.STACK) {
+            return "STACK";
+        }
+        if (k == StorageLocation.Kind.FIELD) {
+            return "HEAP";
+        }
+        return "GLOBAL";
     }
 
     private String resolveSectionName(Address addr) {
@@ -118,7 +232,7 @@ public class DanglingPointerAnalyzer {
     }
 
     private boolean observeSlotWrite(StorageLocation targetStorage, PcodeOp store, StorageLocation writeTarget) {
-        if (!targetStorage.equals(writeTarget)) {
+        if (!storageMatchesSlot(targetStorage, writeTarget)) {
             return false;
         }
         // Any overwrite (zero, fresh allocation, or unknown data) neutralizes the dangling slot.
@@ -137,7 +251,7 @@ public class DanglingPointerAnalyzer {
         if (!isZeroConstant(value)) {
             return false;
         }
-        return targetStorage.equals(writeTarget);
+        return storageMatchesSlot(targetStorage, writeTarget);
     }
 
     private boolean checkStoreEscape(StorageLocation targetStorage, PcodeOp store) {
@@ -249,7 +363,7 @@ public class DanglingPointerAnalyzer {
             System.err.println("[dangling][assert] store at " + store + " did not resolve to an addressable slot");
             return;
         }
-        if (!expected.equals(actual)) {
+        if (!storageMatchesSlot(expected, actual)) {
             String msg = "[dangling][assert] mismatch between freed slot " + expected + " and store target " + actual +
                     " at op " + store;
             System.err.println(msg);
@@ -257,5 +371,38 @@ public class DanglingPointerAnalyzer {
                 throw new IllegalStateException(msg);
             }
         }
+    }
+
+    private boolean storageMatchesSlot(StorageLocation expected, StorageLocation actual) {
+        if (expected == null || actual == null) {
+            return false;
+        }
+        if (expected.equals(actual)) {
+            return true;
+        }
+        if (expected.getBase() == null || actual.getBase() == null) {
+            return false;
+        }
+        if (!expected.getBase().equals(actual.getBase())) {
+            return false;
+        }
+        StorageLocation.Kind ek = expected.getKind();
+        StorageLocation.Kind ak = actual.getKind();
+        if (ek == StorageLocation.Kind.GLOBAL_PTR && ak == StorageLocation.Kind.GLOBAL_ARRAY) {
+            return expected.getOffset() == 0 && actual.getDisplacement() == 0;
+        }
+        if (ek == StorageLocation.Kind.GLOBAL_ARRAY && ak == StorageLocation.Kind.GLOBAL_PTR) {
+            return actual.getOffset() == 0 && expected.getDisplacement() == 0;
+        }
+        if (ek == StorageLocation.Kind.GLOBAL_ARRAY && ak == StorageLocation.Kind.GLOBAL_ARRAY) {
+            if (expected.getScale() == actual.getScale()
+                    && expected.getDisplacement() == actual.getDisplacement()) {
+                if (expected.getIndexRegister() == null || actual.getIndexRegister() == null) {
+                    return true;
+                }
+                return expected.getIndexRegister().equals(actual.getIndexRegister());
+            }
+        }
+        return false;
     }
 }

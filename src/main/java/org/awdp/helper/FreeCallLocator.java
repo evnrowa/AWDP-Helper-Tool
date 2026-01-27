@@ -35,10 +35,24 @@ public class FreeCallLocator {
     }
 
     public List<FreeCallSite> findFreeCalls(TaskMonitor monitor) throws CancelledException {
-        List<FreeCallSite> result = new ArrayList<>();
         FunctionIterator funcs = program.getFunctionManager().getFunctions(true);
+        List<Function> all = new ArrayList<>();
         for (Function f : funcs) {
+            all.add(f);
+        }
+        return findFreeCalls(all, monitor);
+    }
+
+    public List<FreeCallSite> findFreeCalls(Iterable<Function> functions, TaskMonitor monitor) throws CancelledException {
+        List<FreeCallSite> result = new ArrayList<>();
+        if (functions == null) {
+            return result;
+        }
+        for (Function f : functions) {
             monitor.checkCanceled();
+            if (f == null) {
+                continue;
+            }
             DecompileResults res = decompInterface.decompileFunction(f, 60, monitor);
             HighFunction hf = res.getHighFunction();
             if (hf == null) {
@@ -55,7 +69,7 @@ public class FreeCallLocator {
                         continue;
                     }
                     if (isFreeCall(op)) {
-                    result.add(new FreeCallSite(f, hf, op));
+                        result.add(new FreeCallSite(f, hf, op));
                     }
                 }
             }

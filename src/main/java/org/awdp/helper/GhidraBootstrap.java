@@ -30,6 +30,7 @@ public class GhidraBootstrap {
             return;
         }
 
+        configureLogging();
         ensureGhidraUrlProtocolRegistered();
 
         File ghidraHome = resolveBundledGhidraHome();
@@ -41,6 +42,21 @@ public class GhidraBootstrap {
         config.setInitializeLogging(true);
         Application.initializeApplication(layout, config);
         Msg.info(GhidraBootstrap.class, "Ghidra headless initialized");
+    }
+
+    private static void configureLogging() {
+        String level = System.getProperty("awdp.ghidra.loglevel", "").trim();
+        if (level.isEmpty()) {
+            return;
+        }
+        try {
+            URL cfg = GhidraBootstrap.class.getResource("/log4j2-awdp-lvl.xml");
+            if (cfg != null) {
+                System.setProperty("log4j.configurationFile", cfg.toString());
+            }
+        } catch (Throwable ignored) {
+            // best-effort: fall back to Ghidra defaults
+        }
     }
 
     private static void ensureGhidraUrlProtocolRegistered() {

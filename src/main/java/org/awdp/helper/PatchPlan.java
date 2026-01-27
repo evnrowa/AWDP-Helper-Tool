@@ -15,13 +15,62 @@ import ghidra.program.model.lang.Register;
  * </ul>
  */
 public class PatchPlan {
+    /**
+     * Pre-apply selection status. This is filled by {@code PatchPlanSelector} in the patch stage.
+     * Analysis code does not need to set this.
+     */
+    public enum SelectionStatus {
+        /** Chosen for apply. */
+        SELECTED,
+        /** Rejected as unstable/unpatchable in the pre-apply filter. */
+        UNSTABLE,
+        /** Dropped because another plan targets the same storage key. */
+        DROPPED_DUPLICATE,
+        /** Dropped due to arena budget constraints. */
+        DROPPED_BY_BUDGET
+    }
+
+    // Filled by PatchPlanSelector (patch stage) only.
+    public SelectionStatus selectionStatus;
+    public String dropReason;
+    /** Optional extra detail (patch stage only). Kept separate from dropReason for stable aggregation keys. */
+    public String dropDetail;
+    /** Estimated incremental arena cost in bytes (conservative upper bound). */
+    public int estimatedCost;
+
+    /** Storage de-duplication key components (ELF vaddr space). Filled by selector when applicable. */
+    public long storageKeyBaseElfVaddr;
+    public long storageKeyOffset;
+    public int storageKeyIndirectionDepth;
+
+    /**
+     * Patch-stage merge metadata.
+     *
+     * <p>When non-null/non-zero, this plan represents a merged patch that covers multiple original
+     * candidates (typically multiple FREE_SLOT_CLEAR/BY_GLOBAL_PTR plans) but applies as a single
+     * arena payload.
+     */
+    public PatchPlan[] mergedCandidates;
+    public int mergedFromCandidates;
+
     public enum Kind {
         FREE_SLOT_CLEAR,
         PRINTF_FORCE_STRING,
+        PRINTF_REWRITE_PERCENT_S,
         READ_CLAMP_IMM,
         GETS_TO_READ,
         SCANF_S_TO_READ,
-        SCANF_WIDTH_LIMIT
+        SCANF_WIDTH_LIMIT,
+        /** Clamp memcpy/memmove/strncpy immediate length (RDX) to destination buffer size. */
+        MEMCPY_CLAMP_IMM,
+        /** Clamp memcpy/memmove/strncpy length (RDX) to destination buffer remaining bytes. */
+        MEMCPY_CLAMP_LEN,
+        /**
+         * Replace strcpy(dst, src) with a safe inline implementation that clamps the copy length to
+         * (dst_size-1), writes a NUL terminator, clears DF (cld) before any REP string ops, and
+         * returns the original dst pointer in RAX.
+         */
+        STRCPY_CLAMP_REPMOVSB
     }
 
     public enum StoreClearMode {
@@ -137,5 +186,55 @@ public class PatchPlan {
         this.clampImmOffset = clampImmOffset;
         this.clampImmSize = clampImmSize;
         this.getsScanfBufElfVaddr = getsScanfBufElfVaddr;
+    }
+
+    PatchPlan(PatchPlan other) {
+        this(other.kind,
+                other.hookAddress,
+                other.resumeAddress,
+                other.hookInstructionLength,
+                other.imageBase,
+                other.addressDelta,
+                other.hookElfVaddr,
+                other.resumeElfVaddr,
+                other.freeElfVaddr,
+                other.shellcodeElfVaddr,
+                other.shellcodeSizeBytes,
+                other.idxExpressionRegister,
+                other.idxLiveRegister,
+                other.mode,
+                other.storeBaseRegister,
+                other.storeSymbolElfVaddr,
+                other.rbpDisp,
+                other.idxWidthBits,
+                other.baseSymbolElfVaddr,
+                other.globalPtrElfVaddr,
+                other.clearWidthBytes,
+                other.globalBaseAddress,
+                other.scale,
+                other.ehFrameShellcode,
+                other.loadSegment,
+                other.freeTarget,
+                other.printfElfVaddr,
+                other.bufSize,
+                other.bufLocation,
+                other.stackDisp,
+                other.globalBufElfVaddr,
+                other.clampInsnElfVaddr,
+                other.clampImmOffset,
+                other.clampImmSize,
+                other.getsScanfBufElfVaddr);
+
+        this.selectionStatus = other.selectionStatus;
+        this.dropReason = other.dropReason;
+        this.dropDetail = other.dropDetail;
+        this.estimatedCost = other.estimatedCost;
+
+        this.storageKeyBaseElfVaddr = other.storageKeyBaseElfVaddr;
+        this.storageKeyOffset = other.storageKeyOffset;
+        this.storageKeyIndirectionDepth = other.storageKeyIndirectionDepth;
+
+        this.mergedCandidates = other.mergedCandidates;
+        this.mergedFromCandidates = other.mergedFromCandidates;
     }
 }

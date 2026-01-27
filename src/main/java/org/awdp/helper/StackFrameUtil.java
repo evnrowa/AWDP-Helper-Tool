@@ -1,5 +1,8 @@
 package org.awdp.helper;
 
+import org.awdp.helper.analysis.stack.StackAnalyzer;
+import org.awdp.helper.analysis.stack.StackFrameFacts;
+
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Instruction;
 import ghidra.program.model.listing.Listing;
@@ -44,14 +47,15 @@ final class StackFrameUtil {
             return new FrameInfo(0, 0, 0, false, false);
         }
 
-        FramePointerProbe fp = probeFramePointer(program, function);
-        long prologue = resolvePrologueSubRsp(program, function);
-        long ghidraModel = resolveGhidraFrameModel(program, function);
-        long allocation = prologue > 0 ? prologue : ghidraModel;
+        // FACT MIGRATION (v1/2.2): frame facts are derived by StackAnalyzer.
+        StackFrameFacts facts = StackAnalyzer.analyzeStackFrameFacts(program, function);
+        long prologue = facts.prologueAllocBytes();
+        long ghidraModel = facts.ghidraModelBytes();
+        long allocation = facts.allocationBytes();
 
         if (DebugFlags.PATCH_DEBUG) {
             System.err.println("[frame] function=" + function.getName());
-            System.err.println("[frame] alloc=0x" + Long.toHexString(allocation) + ", has_fp=" + fp.hasFramePointer);
+            System.err.println("[frame] alloc=0x" + Long.toHexString(allocation) + ", has_fp=" + facts.hasFramePointer());
         }
 
         boolean hasPrologue = prologue > 0;
@@ -68,7 +72,7 @@ final class StackFrameUtil {
             System.err.println("[frame][WARN] using prologue_sub_rsp");
         }
 
-        return new FrameInfo(allocation, prologue, ghidraModel, fp.hasFramePointer, fp.pushRbp);
+        return new FrameInfo(allocation, prologue, ghidraModel, facts.hasFramePointer(), facts.pushRbp());
     }
 
     /**
@@ -84,43 +88,31 @@ final class StackFrameUtil {
         if (frame == null || frame.allocationBytes <= 0) {
             return 0;
         }
-        if (frame.hasFramePointer) {
-            long rbpOff = normalizeStackOffToRbpOff(frame, stackOff);
+        StackFrameFacts facts = toFacts(frame);
+        if (facts.hasFramePointer()) {
+            long rbpOff = StackAnalyzer.normalizeStackOffToRbpOff(facts, stackOff);
             if (DebugFlags.PATCH_DEBUG) {
                 System.err.println("[stack] raw_stack_off=0x" + Long.toHexString(stackOff));
                 System.err.println("[stack] rbp_off=0x" + Long.toHexString(rbpOff) + " (normalized)");
             }
-            if (rbpOff >= 0) {
-                return 0;
-            }
-            long max = -rbpOff;
-            if (max <= 0) {
-                return 0;
-            }
-            // For frame-pointer functions, locals should satisfy: -rbpOff <= stackAlloc.
-            if (max > frame.allocationBytes) {
-                return 0;
-            }
-            return max;
+            return StackAnalyzer.maxPossibleCapacityBytes(facts, stackOff);
         }
-        long abs = Math.abs(stackOff);
-        if (abs <= 0 || abs > frame.allocationBytes) {
-            return 0;
-        }
-        long max = frame.allocationBytes - abs;
-        return max > 0 ? max : 0;
+        return StackAnalyzer.maxPossibleCapacityBytes(facts, stackOff);
     }
 
     static long normalizeStackOffToRbpOff(FrameInfo frame, long stackOff) {
-        if (frame == null || !frame.hasFramePointer) {
-            return stackOff;
-        }
-        // Stack locations are represented as STACK:<offset> relative to entry RSP.
-        // For canonical frame-pointer prologues (push rbp; mov rbp,rsp), RBP equals entry RSP - 8.
-        // Therefore rbp-relative offset = (entryRsp-relative offset) + 8.
-        return stackOff + PTR_SIZE_BYTES;
+        // FACT MIGRATION (v1/2.2): frame offset normalization lives in StackAnalyzer.
+        return StackAnalyzer.normalizeStackOffToRbpOff(toFacts(frame), stackOff);
     }
 
+    private static StackFrameFacts toFacts(FrameInfo frame) {
+        if (frame == null) {
+            return new StackFrameFacts(0, 0, 0, false, false);
+        }
+        return new StackFrameFacts(frame.allocationBytes, frame.prologueAllocBytes, frame.ghidraModelBytes, frame.hasFramePointer, frame.pushRbp);
+    }
+
+    @SuppressWarnings("unused")
     private static long resolveGhidraFrameModel(Program program, Function function) {
         try {
             int fs = function.getStackFrame().getFrameSize();
@@ -130,6 +122,7 @@ final class StackFrameUtil {
         }
     }
 
+    @SuppressWarnings("unused")
     private static long resolvePrologueSubRsp(Program program, Function function) {
         try {
             Listing listing = program.getListing();
@@ -195,6 +188,7 @@ final class StackFrameUtil {
         }
     }
 
+    @SuppressWarnings("unused")
     private static FramePointerProbe probeFramePointer(Program program, Function function) {
         try {
             Listing listing = program.getListing();
