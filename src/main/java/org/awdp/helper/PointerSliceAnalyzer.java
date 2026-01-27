@@ -3,6 +3,9 @@ package org.awdp.helper;
 import java.util.HashSet;
 import java.util.Set;
 
+import org.awdp.helper.analysis.stack.StackAnalyzer;
+import org.awdp.helper.analysis.stack.StackRef;
+
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressSpace;
 import ghidra.program.model.address.AddressOutOfBoundsException;
@@ -20,10 +23,12 @@ import ghidra.program.model.pcode.Varnode;
  */
 public class PointerSliceAnalyzer {
     private static final boolean DEBUG = false;
-    private static final boolean TRACE_STORE = Boolean.parseBoolean(System.getProperty("dangling.trace.store", "true"));
+    // NOTE: These traces are intentionally default-OFF to avoid polluting stdout during
+    // normal analysis/harness runs. Enable explicitly with JVM properties.
+    private static final boolean TRACE_STORE = Boolean.parseBoolean(System.getProperty("dangling.trace.store", "false"));
     private static final boolean TRACE_LOAD = Boolean.parseBoolean(System.getProperty("dangling.trace.load", "false"));
-    private static final boolean TRACE_CALL = Boolean.parseBoolean(System.getProperty("dangling.trace.call", "true"));
-    private static final boolean TRACE_ARG = Boolean.parseBoolean(System.getProperty("dangling.trace.arg", "true"));
+    private static final boolean TRACE_CALL = Boolean.parseBoolean(System.getProperty("dangling.trace.call", "false"));
+    private static final boolean TRACE_ARG = Boolean.parseBoolean(System.getProperty("dangling.trace.arg", "false"));
     private static final boolean TRACE_PTR = Boolean.parseBoolean(System.getProperty("dangling.trace.ptr", "false"));
     private final Program program;
     private final boolean imageRelativeDisplay;
@@ -161,9 +166,9 @@ public class PointerSliceAnalyzer {
             cursor = cursor.getDef().getInput(0);
         }
 
-        StorageLocation stackFast = tryFastStackAddress(cursor);
-        if (stackFast.getKind() != StorageLocation.Kind.UNKNOWN) {
-            return stackFast;
+        java.util.Optional<StackAddr> fast = tryFastStackAddr(cursor);
+        if (fast.isPresent()) {
+            return buildStackLocation(fast.get());
         }
 
         // IMPORTANT: do not let indexed-global probing poison `seen` for fallback analysis.
@@ -175,7 +180,7 @@ public class PointerSliceAnalyzer {
         if (address != null) {
             AddressSpace space = address.getAddressSpace();
             if (space.isStackSpace()) {
-                return new StorageLocation(StorageLocation.Kind.STACK, stackBaseAddress0(), address.getOffset());
+                return buildStackLocationFromOffset(address.getOffset(), "stack_space");
             }
             if (isGlobalSpace(space)) {
                 return new StorageLocation(StorageLocation.Kind.GLOBAL, address, 0);
@@ -192,43 +197,6 @@ public class PointerSliceAnalyzer {
                     + describeExpr(cursor, new HashSet<>()));
         }
         return fallback;
-    }
-
-    private StorageLocation tryFastStackAddress(Varnode addrVn) {
-        if (program == null || addrVn == null) {
-            return StorageLocation.unknown();
-        }
-        Address direct = addrVn.getAddress();
-        if (direct != null && direct.getAddressSpace() != null && direct.getAddressSpace().isStackSpace()) {
-            return new StorageLocation(StorageLocation.Kind.STACK, stackBaseAddress0(), direct.getOffset());
-        }
-        PcodeOp def = addrVn.getDef();
-        if (def == null || def.getNumInputs() < 2) {
-            return StorageLocation.unknown();
-        }
-        int opc = def.getOpcode();
-        if (opc != PcodeOp.PTRSUB && opc != PcodeOp.INT_ADD) {
-            return StorageLocation.unknown();
-        }
-        Varnode baseVn = def.getInput(0);
-        Varnode offVn = def.getInput(1);
-        if (baseVn == null || offVn == null || !baseVn.isRegister() || !offVn.isConstant()) {
-            return StorageLocation.unknown();
-        }
-        Register baseReg = resolveRegister(baseVn);
-        if (baseReg == null || !isStackBaseRegisterName(baseReg.getName())) {
-            return StorageLocation.unknown();
-        }
-        long stackOff = signExtendConst(offVn);
-        try {
-            Address a = stackBaseAddress0();
-            if (DebugFlags.PATCH_DEBUG) {
-                System.err.println("[addr] terminal STACK address: " + baseReg.getName() + " " + formatSignedHex(stackOff));
-            }
-            return new StorageLocation(StorageLocation.Kind.STACK, a, stackOff);
-        } catch (RuntimeException ex) {
-            return StorageLocation.unknown();
-        }
     }
 
     private StorageLocation walkDef(Varnode varnode, Set<Varnode> seen) {
@@ -248,7 +216,7 @@ public class PointerSliceAnalyzer {
         if (addr != null) {
             AddressSpace space = addr.getAddressSpace();
             if (space.isStackSpace()) {
-                return new StorageLocation(StorageLocation.Kind.STACK, stackBaseAddress0(), addr.getOffset());
+                return buildStackLocationFromOffset(addr.getOffset(), "stack_space");
             }
             if (isGlobalSpace(space)) {
                 return new StorageLocation(StorageLocation.Kind.GLOBAL, addr, 0);
@@ -328,25 +296,18 @@ public class PointerSliceAnalyzer {
         // Fast-path terminal stack addresses (e.g., PTRSUB(RSP, -0x48), INT_ADD(RBP, -0x40)).
         // IMPORTANT: do not recurse into the base register's definition. That can create cycles,
         // but the address semantics are already fully determined by (stackbase + const).
-        PcodeOp def0 = term.getDef();
-        if (def0 != null && def0.getNumInputs() >= 2 &&
-                (def0.getOpcode() == PcodeOp.PTRSUB || def0.getOpcode() == PcodeOp.INT_ADD)) {
-            Varnode base = def0.getInput(0);
-            Varnode off = def0.getInput(1);
-            if (base != null && base.isRegister() && off != null && off.isConstant()) {
-                Register r = resolveRegister(base);
-                if (r != null && isStackBaseRegisterName(r.getName())) {
-                    long stackOff = signExtendConst(off);
-                    if (DebugFlags.PATCH_DEBUG) {
-                        System.err.println("[addr] terminal STACK address: " + r.getName() + " " + formatSignedHex(stackOff));
-                    }
-                    // For indexed-global parsing, treat stack offsets as displacement only when no global base is known.
-                    if (parts.base == null) {
-                        parts.displacement += stackOff;
-                    }
-                    return;
-                }
+        // FACT MIGRATION (v1/2.1): stackbase+const recognition lives in StackAnalyzer.
+        java.util.Optional<StackRef> stackRef = StackAnalyzer.tryStackBasePlusConstRef(program, term);
+        if (stackRef.isPresent()) {
+            long stackOff = stackRef.get().stackOffSigned();
+            if (DebugFlags.PATCH_DEBUG) {
+                System.err.println("[addr] terminal STACK address: " + stackRef.get().baseReg() + " " + formatSignedHex(stackOff));
             }
+            // For indexed-global parsing, treat stack offsets as displacement only when no global base is known.
+            if (parts.base == null) {
+                parts.displacement += stackOff;
+            }
+            return;
         }
 
         // Cycle handling: prevent infinite recursion, but do not automatically invalidate.
@@ -488,6 +449,12 @@ public class PointerSliceAnalyzer {
     }
 
     private static boolean isStackBaseRegisterName(String regName) {
+        // FACT MIGRATION (v1/2.1): stack base register name recognition lives in StackAnalyzer.
+        return StackAnalyzer.isStackBaseRegisterName(regName);
+    }
+
+    @SuppressWarnings("unused")
+    private static boolean legacyIsStackBaseRegisterName(String regName) {
         if (regName == null) {
             return false;
         }
@@ -497,7 +464,14 @@ public class PointerSliceAnalyzer {
                 n.contains("SPACEBASE") || n.contains("STACK");
     }
 
+    // vn.getOffset() is raw bits; it must be sign-extended to get the real stack displacement.
     private static long signExtendConst(Varnode c) {
+        // FACT MIGRATION (v1/2.1): sign-extension normalization lives in StackAnalyzer.
+        return StackAnalyzer.signExtendConst(c);
+    }
+
+    @SuppressWarnings("unused")
+    private static long legacySignExtendConst(Varnode c) {
         if (c == null) {
             return 0;
         }
@@ -510,6 +484,88 @@ public class PointerSliceAnalyzer {
         long mask = (1L << bits) - 1L;
         v &= mask;
         return (v ^ signBit) - signBit;
+    }
+
+    private java.util.Optional<StackAddr> tryFastStackAddr(Varnode addrVn) {
+        // FACT MIGRATION (v1/2.1): stack fast-path resolution lives in StackAnalyzer.
+        return StackAnalyzer.tryFastStackRef(program, addrVn)
+                .map(ref -> new StackAddr(ref.stackOffSigned(), ref.rawConstBits(), ref.constSizeBytes(), ref.proof(), ref.baseReg()));
+    }
+
+    @SuppressWarnings("unused")
+    private java.util.Optional<StackAddr> legacyTryFastStackAddr(Varnode addrVn) {
+        if (program == null || addrVn == null) {
+            return java.util.Optional.empty();
+        }
+        Address direct = addrVn.getAddress();
+        if (direct != null && direct.getAddressSpace() != null && direct.getAddressSpace().isStackSpace()) {
+            StackAddr addr = new StackAddr(direct.getOffset(), 0L, 0, "stack_space", null);
+            return java.util.Optional.of(addr);
+        }
+        PcodeOp def = addrVn.getDef();
+        if (def == null || def.getNumInputs() < 2) {
+            return java.util.Optional.empty();
+        }
+        int opc = def.getOpcode();
+        if (opc != PcodeOp.PTRSUB && opc != PcodeOp.INT_ADD && opc != PcodeOp.INT_SUB) {
+            return java.util.Optional.empty();
+        }
+        Varnode baseVn = def.getInput(0);
+        Varnode offVn = def.getInput(1);
+        if (baseVn == null || offVn == null || !baseVn.isRegister() || !offVn.isConstant()) {
+            return java.util.Optional.empty();
+        }
+        Register baseReg = resolveRegister(baseVn);
+        if (baseReg == null || !legacyIsStackBaseRegisterName(baseReg.getName())) {
+            return java.util.Optional.empty();
+        }
+        StackAddr addr = stackAddrFromConst(opc, offVn,
+                opc == PcodeOp.INT_SUB ? "intsub_stackbase" : "ptrsub_stackbase",
+                baseReg.getName());
+        if (addr == null) {
+            return java.util.Optional.empty();
+        }
+        return java.util.Optional.of(addr);
+    }
+
+    private StackAddr stackAddrFromConst(int opc, Varnode offVn, String proof, String baseReg) {
+        long raw = offVn != null ? offVn.getOffset() : 0;
+        int sizeBytes = offVn != null ? offVn.getSize() : 0;
+        long signed = signExtendConst(offVn);
+        long stackOffSigned = opc == PcodeOp.INT_SUB ? -signed : signed;
+        if (DebugFlags.PATCH_DEBUG && sizeBytes > 0) {
+            System.err.println("[stack-offset/v2] raw=0x" + Long.toHexString(raw) +
+                    " size=" + sizeBytes + " signed=" + formatSignedHex(stackOffSigned));
+        }
+        return new StackAddr(stackOffSigned, raw, sizeBytes, proof, baseReg);
+    }
+
+    private StorageLocation buildStackLocation(StackAddr addr) {
+        Address base = stackBaseAddress0();
+        if (base == null) {
+            return StorageLocation.unknown();
+        }
+        if (DebugFlags.PATCH_DEBUG) {
+            String raw = addr.constSizeBytes > 0 && addr.rawConstBits != null ? ("0x" + Long.toHexString(addr.rawConstBits)) : "na";
+            System.err.println("[stack-resolve/v2] isStack=true raw=" + raw +
+                    " signed=" + formatSignedHex(addr.stackOffSigned) + " proof=" + addr.proof);
+        }
+        return StorageLocation.stack(base, addr.stackOffSigned,
+                addr.rawConstBits != null ? addr.rawConstBits : 0L,
+                addr.constSizeBytes,
+                addr.baseReg);
+    }
+
+    private StorageLocation buildStackLocationFromOffset(long stackOffSigned, String proof) {
+        Address base = stackBaseAddress0();
+        if (base == null) {
+            return StorageLocation.unknown();
+        }
+        if (DebugFlags.PATCH_DEBUG) {
+            System.err.println("[stack-resolve/v2] isStack=true raw=na signed=" +
+                    formatSignedHex(stackOffSigned) + " proof=" + proof);
+        }
+        return StorageLocation.stack(base, stackOffSigned, 0L, 0, null);
     }
 
     private static String formatSignedHex(long v) {

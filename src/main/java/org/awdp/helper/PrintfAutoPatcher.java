@@ -19,13 +19,14 @@ import java.nio.file.StandardOpenOption;
 
 /**
  * Builds and applies an ELF patch that rewrites printf(buf) into printf("%s", buf)
- * by redirecting the original call-site to injected shellcode inside .eh_frame.
+ * by redirecting the original call-site to injected code emitted in an append-only
+ * executable arena at the start of .eh_frame.
  *
  * <p>Strict scope (v1):
  * - ELF64 little-endian x86-64 only
  * - printf only (printf/printf@plt)
- * - only when the original call has exactly one argument and it is non-constant
- * - injection policy: overwrite the beginning of .eh_frame (unwind info is corrupted)
+ * - lightweight rewrite fast-path: printf(<non-const-pointer>) -> printf("%s", <orig>)
+ * - arena policy: append-only arena stored at the beginning of .eh_frame (unwind info is corrupted)
  */
 public final class PrintfAutoPatcher {
 
@@ -47,6 +48,28 @@ public final class PrintfAutoPatcher {
         }
     }
 
+    static ArenaCostEstimate estimateArenaBytes(File currentElf,
+                                               ElfBinary elf,
+                                               ElfBinary.Section ehFrame,
+                                               EhFramePatchArena.ArenaBounds bounds,
+                                               PatchPlan plan) {
+        if (currentElf == null || elf == null || ehFrame == null || plan == null) {
+            return null;
+        }
+        if (plan.kind != PatchPlan.Kind.PRINTF_FORCE_STRING) {
+            return null;
+        }
+        int bodySize;
+        try {
+            bodySize = X64Shellcode.buildPrintfForceStringChained(0, plan.printfElfVaddr).length;
+        } catch (Exception ex) {
+            return null;
+        }
+        long instanceId = PatchChainManager.patchInstanceId(plan);
+        return PatchChainManager.estimateChainedArenaBytes(currentElf, elf, ehFrame, bounds,
+                plan.hookElfVaddr, plan.resumeElfVaddr, instanceId, bodySize);
+    }
+
     public PatchAttempt buildPatchAttempt(Program program, File originalElf, PrintfCallLocator.PrintfCallSite site) {
         Address callAddr = site != null ? site.getAddress() : null;
         if (program == null || originalElf == null || site == null || site.callOp == null) {
@@ -54,8 +77,8 @@ public final class PrintfAutoPatcher {
         }
         PcodeOpAST callOp = site.callOp;
         // CALL inputs: [0]=target, [1..]=args
-        if (callOp.getNumInputs() != 2) {
-            return PatchAttempt.fail("printf does not have exactly one argument");
+        if (callOp.getNumInputs() < 2) {
+            return PatchAttempt.fail("printf missing format argument");
         }
         Varnode fmt = callOp.getInput(1);
         if (fmt == null) {
@@ -72,6 +95,12 @@ public final class PrintfAutoPatcher {
         }
         if (fmt.isConstant() && fmt.getOffset() == 0) {
             return PatchAttempt.fail("format argument is null");
+        }
+
+        // Fast-path (NEW): rewrite printf(<non-const-pointer>) into printf("%s", <orig>)
+        // without constructing/sanitizing strings and without the arena-heavy PRINTF_FORCE_STRING chain.
+        if (!isLikelyPointer(program, fmt)) {
+            return PatchAttempt.fail("format argument is not a pointer-typed varnode");
         }
 
         Address hookAddress = site.getAddress();
@@ -106,6 +135,8 @@ public final class PrintfAutoPatcher {
             return PatchAttempt.fail("missing PT_LOAD containing .eh_frame");
         }
 
+        EhFramePatchArena.ArenaBounds arenaBounds = EhFramePatchArena.computeBounds(elf, ehFrame);
+
         long imageBase = program.getImageBase() != null ? program.getImageBase().getOffset() : 0;
         long elfMinVaddr = elf.minLoadVaddr();
         long addressDelta;
@@ -121,24 +152,148 @@ public final class PrintfAutoPatcher {
             return PatchAttempt.fail("address normalization produced negative vaddr");
         }
 
-        int shellSize = X64Shellcode.sizePrintfForceString();
-        int injectOffInEh = alignUp(0, 8);
-        if ((long) injectOffInEh + (long) shellSize > ehFrame.size) {
-            return PatchAttempt.fail(".eh_frame too small for overwrite injection");
+        boolean simpleRewriteEligible = true;
+        if (simpleRewriteEligible) {
+            // Build a lightweight plan. The apply stage will:
+            // - patch the original call-site to jmp into a tiny stub in .eh_frame
+            // - stub will set (rdi="%s", rsi=<orig fmt pointer>) and call the original printf target
+            // - then it jumps to resume.
+            PatchPlan plan = new PatchPlan(
+                    PatchPlan.Kind.PRINTF_REWRITE_PERCENT_S,
+                    hookAddress,
+                    resumeAddress,
+                    hookLen,
+                    imageBase,
+                    addressDelta,
+                    hookElfVaddr,
+                    resumeElfVaddr,
+                    0,
+                    0,
+                    0,
+                    null,
+                    null,
+                    null,
+                    null,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    null,
+                    load,
+                    null,
+                    0,
+                    0,
+                    null,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0);
+            // NOTE: we intentionally do not reserve/preview arena space here (analysis can fail-open).
+            return PatchAttempt.ok(plan, "PRINTF_REWRITE_PERCENT_S");
         }
-        long shellElfVaddr = ehFrame.addr + (long) injectOffInEh;
-        Address ehShell = program.getAddressFactory().getDefaultAddressSpace().getAddress(shellElfVaddr + addressDelta);
 
-        int callOff = X64Shellcode.callSiteOffsetPrintfForceString();
-        int jmpOff = X64Shellcode.jmpSiteOffsetPrintfForceString();
-        if (callOff < 0 || jmpOff < 0 ||
-                !X64.fitsRel32(shellElfVaddr + callOff, printfElfVaddr, 5) ||
-                !X64.fitsRel32(shellElfVaddr + jmpOff, resumeElfVaddr, 5) ||
-                !X64.fitsRel32(hookElfVaddr, shellElfVaddr, 5)) {
-            return PatchAttempt.fail("rel32 out of range");
+        // Legacy path (kept for compatibility).
+        int shellSize = X64Shellcode.sizePrintfForceStringChained();
+
+        PatchPlan tmp = new PatchPlan(
+                PatchPlan.Kind.PRINTF_FORCE_STRING,
+                hookAddress,
+                resumeAddress,
+                hookLen,
+                imageBase,
+                addressDelta,
+                hookElfVaddr,
+                resumeElfVaddr,
+                0,
+                0,
+                shellSize,
+                null,
+                null,
+                null,
+                null,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                1,
+                null,
+                load,
+                null,
+                printfElfVaddr,
+                0,
+                null,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0);
+
+        long instanceId = PatchChainManager.patchInstanceId(tmp);
+        long dispatcherInstanceId = PatchChainManager.dispatcherInstanceId(hookElfVaddr, resumeElfVaddr);
+        long nodeInstanceId = PatchChainManager.chainNodeInstanceId(hookElfVaddr, instanceId);
+
+        EhFramePatchArena.AllocResult dispPrev;
+        EhFramePatchArena.AllocResult bodyPrev;
+        boolean degradedPreview = false;
+        long dispMinVa = 0;
+        long dispMaxVa = 0;
+        long bodyMinVa = 0;
+        long bodyMaxVa = 0;
+        try (FileChannel ch = FileChannel.open(originalElf.toPath(), StandardOpenOption.READ)) {
+            EhFramePatchArena.setDebugElfPath(originalElf.getAbsolutePath());
+            EhFramePatchArena.PreviewSession ps = EhFramePatchArena.openPreviewSession(ch, ehFrame, arenaBounds);
+            dispPrev = ps.reserve(PatchChainManager.DISPATCHER_SIZE, dispatcherInstanceId);
+            bodyPrev = ps.reserve(shellSize, instanceId);
+            ps.reserve(PatchChainManager.ARENA_NODE_PAYLOAD_SIZE, nodeInstanceId);
+            EhFramePatchArena.clearDebugElfPath();
+        } catch (IOException ex) {
+            EhFramePatchArena.clearDebugElfPath();
+            degradedPreview = true;
+            long hardMax = arenaBounds != null ? (long) arenaBounds.hardMax : Math.min(0xffffL, ehFrame.size);
+            long minPayloadVa = ehFrame.addr + alignUp(8, 16) + 16;
+            dispMinVa = minPayloadVa;
+            dispMaxVa = alignDown(ehFrame.addr + hardMax - (16L + (long) PatchChainManager.DISPATCHER_SIZE), 16);
+            bodyMinVa = minPayloadVa;
+            bodyMaxVa = alignDown(ehFrame.addr + hardMax - (16L + (long) shellSize), 16);
+            if (DebugFlags.PATCH_DEBUG || Boolean.getBoolean("awdp.arena.debug")) {
+                System.err.println("[arena][warn] preview failed during analysis; degrading checks. reason='" + ex.getMessage() + "'");
+            }
+            // Populate placeholders so later code can reuse fields for display.
+            dispPrev = new EhFramePatchArena.AllocResult(0, PatchChainManager.DISPATCHER_SIZE, true, dispMinVa, -1);
+            bodyPrev = new EhFramePatchArena.AllocResult(0, shellSize, true, bodyMinVa, -1);
+        }
+
+        int callOff = X64Shellcode.callSiteOffsetPrintfForceStringChained();
+        if (callOff < 0) {
+            return PatchAttempt.fail("call site offset invalid");
+        }
+        if (!degradedPreview) {
+            if (!X64.fitsRel32(bodyPrev.codeVa + (long) callOff, printfElfVaddr, 5) ||
+                    !X64.fitsRel32(hookElfVaddr, dispPrev.codeVa, 5)) {
+                return PatchAttempt.fail("rel32 out of range");
+            }
+        } else {
+            // Require rel32 to fit for any plausible arena placement within .eh_frame.
+            boolean okBody = X64.fitsRel32(bodyMinVa + (long) callOff, printfElfVaddr, 5) &&
+                    X64.fitsRel32(bodyMaxVa + (long) callOff, printfElfVaddr, 5);
+            boolean okDisp = X64.fitsRel32(hookElfVaddr, dispMinVa, 5) &&
+                    X64.fitsRel32(hookElfVaddr, dispMaxVa, 5);
+            if (!okBody || !okDisp) {
+                return PatchAttempt.fail("rel32 out of range (degraded)");
+            }
         }
         try {
-            X64Shellcode.computeRipDisp32ForPercentS(shellElfVaddr);
+            X64Shellcode.computeRipDisp32ForPercentS(bodyPrev.codeVa);
         } catch (IllegalArgumentException ex) {
             return PatchAttempt.fail("literal rip disp32 out of range");
         }
@@ -149,9 +304,12 @@ public final class PrintfAutoPatcher {
             System.out.println("  hookElfVaddr=0x" + Long.toHexString(hookElfVaddr));
             System.out.println("  resumeElfVaddr=0x" + Long.toHexString(resumeElfVaddr));
             System.out.println("  printfElfVaddr=0x" + Long.toHexString(printfElfVaddr));
-            System.out.println("  shellElfVaddr=0x" + Long.toHexString(shellElfVaddr));
+            System.out.println("  shellElfVaddr=0x" + Long.toHexString(bodyPrev.codeVa));
             System.out.println("  shellcodeSize=0x" + Integer.toHexString(shellSize));
         }
+
+        long shellElfVaddr = bodyPrev.codeVa;
+        Address ehShell = program.getAddressFactory().getDefaultAddressSpace().getAddress(shellElfVaddr + addressDelta);
 
         PatchPlan plan = new PatchPlan(
                 PatchPlan.Kind.PRINTF_FORCE_STRING,
@@ -189,7 +347,17 @@ public final class PrintfAutoPatcher {
                 0,
                 0,
                 0);
-        return PatchAttempt.ok(plan, "PRINTF_FORCE_STRING");
+        return PatchAttempt.ok(plan, degradedPreview ? "PRINTF_FORCE_STRING_ARENA_DEGRADED_TRY" : "PRINTF_FORCE_STRING");
+    }
+
+    private static long alignUp(long v, int align) {
+        long mask = align - 1L;
+        return (v + mask) & ~mask;
+    }
+
+    private static long alignDown(long v, int align) {
+        long mask = align - 1L;
+        return v & ~mask;
     }
 
     static ConstCStringCheck isProvenConstCString(Program program, Varnode fmtVn) {
@@ -327,7 +495,7 @@ public final class PrintfAutoPatcher {
         if (originalElf == null || plan == null) {
             throw new IOException("missing input");
         }
-        if (plan.kind != PatchPlan.Kind.PRINTF_FORCE_STRING) {
+        if (plan.kind != PatchPlan.Kind.PRINTF_FORCE_STRING && plan.kind != PatchPlan.Kind.PRINTF_REWRITE_PERCENT_S) {
             throw new IOException("wrong patch plan kind");
         }
         Path src = originalElf.toPath();
@@ -347,63 +515,228 @@ public final class PrintfAutoPatcher {
             throw new IOException("PT_LOAD mismatch for .eh_frame");
         }
 
+        EhFramePatchArena.ArenaBounds arenaBounds = EhFramePatchArena.computeBounds(elf, ehFrame);
+
         long hookVaddr = plan.hookElfVaddr;
-        long shellVaddr = plan.shellcodeElfVaddr;
         long resumeVaddr = plan.resumeElfVaddr;
         long printfVaddr = plan.printfElfVaddr;
 
-        ProgramHeader hookSeg = elf.findLoadSegmentContainingVaddr(hookVaddr);
-        if (hookSeg == null) {
-            throw new IOException("cannot map hook address to file");
-        }
-        ProgramHeader shellSeg = elf.findLoadSegmentContainingVaddr(shellVaddr);
-        if (shellSeg == null || shellSeg.index != load.index) {
-            throw new IOException(".eh_frame injection is not within expected PT_LOAD");
+        if (plan.kind == PatchPlan.Kind.PRINTF_REWRITE_PERCENT_S) {
+            long instanceId = percentSRewriteInstanceId(hookVaddr, resumeVaddr);
+            return applyPercentSRewrite(dst, elf, ehFrame, arenaBounds, load, hookVaddr, resumeVaddr, plan.hookInstructionLength, instanceId);
         }
 
-        long hookFileOff = hookSeg.mapVaddrToFileOffset(hookVaddr);
-        long shellFileOff = shellSeg.mapVaddrToFileOffset(shellVaddr);
-        int injectOffInEh = (int) (shellVaddr - ehFrame.addr);
-        if (injectOffInEh < 0) {
-            throw new IOException("shellcode vaddr is before .eh_frame");
-        }
-        long shellFileOffBySection = ehFrame.offset + (long) injectOffInEh;
-        if (shellFileOffBySection != shellFileOff) {
-            throw new IOException("shellcode file offset mapping mismatch for .eh_frame");
-        }
-
-        byte[] shellcode = X64Shellcode.buildPrintfForceString(shellVaddr, printfVaddr, resumeVaddr);
+        long instanceId = PatchChainManager.patchInstanceId(plan);
 
         try (FileChannel ch = FileChannel.open(dst, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
-            if ((long) injectOffInEh + (long) shellcode.length > ehFrame.size) {
-                throw new IOException("shellcode placement out of .eh_frame bounds");
-            }
-
-            // (1) Inject shellcode into .eh_frame.
-            ch.write(ByteBuffer.wrap(shellcode), shellFileOffBySection);
-
-            // (2) Modify the PT_LOAD flags that map .eh_frame to RX (PF_R | PF_X, no PF_W).
+            // (1) Modify the PT_LOAD flags that map .eh_frame to RX (PF_R | PF_X, no PF_W).
             int newFlags = (load.flags | ProgramHeader.PF_R | ProgramHeader.PF_X) & ~ProgramHeader.PF_W;
             ByteBuffer flagsBuf = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN);
             flagsBuf.putInt(newFlags).flip();
             ch.write(flagsBuf, load.flagsFieldFileOffset());
 
-            // (3) Overwrite original call with a rel32 jmp to the injected shellcode.
-            int hookLen = plan.hookInstructionLength;
-            if (hookLen < 5) {
-                throw new IOException("hook instruction too short");
-            }
-            byte[] jmp = X64.jmpRel32(hookVaddr, shellVaddr);
-            ByteBuffer patchBuf = ByteBuffer.allocate(hookLen);
-            patchBuf.put(jmp);
-            for (int i = 5; i < hookLen; i++) {
-                patchBuf.put((byte) 0x90);
-            }
-            patchBuf.flip();
-            ch.write(patchBuf, hookFileOff);
+            PatchChainManager mgr = PatchChainManager.forPath(dst);
+            PatchChainManager.ChainState chain = mgr.ensureChain(ch, elf, ehFrame, load,
+                    hookVaddr, resumeVaddr, plan.hookInstructionLength);
+
+            EhFramePatchArena.AllocResult body = EhFramePatchArena.append(ch, ehFrame, arenaBounds, instanceId,
+                    new EhFramePatchArena.PayloadBuilder() {
+                        @Override
+                        public int size() {
+                            return X64Shellcode.sizePrintfForceStringChained();
+                        }
+
+                        @Override
+                        public byte[] build(long shellVaddr) {
+                            return X64Shellcode.buildPrintfForceStringChained(shellVaddr, printfVaddr);
+                        }
+                    });
+
+            mgr.appendPatch(ch, elf, ehFrame, chain, instanceId, body.codeVa, body.codeSize);
         }
 
         return dst.toFile();
+    }
+
+    private static File applyPercentSRewrite(Path dst,
+                                             ElfBinary elf,
+                                             ElfBinary.Section ehFrame,
+                                             EhFramePatchArena.ArenaBounds arenaBounds,
+                                             ProgramHeader load,
+                                             long hookVaddr,
+                                             long resumeVaddr,
+                                             int hookLen,
+                                             long instanceId) throws IOException {
+        if (dst == null || elf == null || ehFrame == null || arenaBounds == null || load == null) {
+            throw new IOException("missing input");
+        }
+        if (hookLen < 5) {
+            throw new IOException("hook instruction too short");
+        }
+
+        try (FileChannel ch = FileChannel.open(dst, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+            // Make .eh_frame mapping RX.
+            int newFlags = (load.flags | ProgramHeader.PF_R | ProgramHeader.PF_X) & ~ProgramHeader.PF_W;
+            ByteBuffer flagsBuf = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN);
+            flagsBuf.putInt(newFlags).flip();
+            ch.write(flagsBuf, load.flagsFieldFileOffset());
+
+            // Parse original call target from the bytes at the hook (must be CALL rel32).
+            long hookOff = mapVaddrToFileOffset(elf, hookVaddr);
+            byte[] callBytes = readBytes(ch, hookOff, 5);
+            if ((callBytes[0] & 0xff) != 0xE8) {
+                throw new IOException("unsupported hook: expected CALL rel32 at hook");
+            }
+            int rel = ByteBuffer.wrap(callBytes, 1, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
+            long callTargetVaddr = hookVaddr + 5L + (long) rel;
+
+            // Emit a tiny, single-entry stub that:
+            //   mov rsi, rdi
+            //   lea rdi, [rip+"%s"]
+            //   xor eax, eax
+            //   call <original printf target>
+            //   jmp <resume>
+            EhFramePatchArena.AllocResult body = EhFramePatchArena.append(ch, ehFrame, arenaBounds, instanceId,
+                    new EhFramePatchArena.PayloadBuilder() {
+                        @Override
+                        public int size() {
+                            return sizePrintfPercentSRewriteStub();
+                        }
+
+                        @Override
+                        public byte[] build(long shellVaddr) {
+                            try {
+                                return buildPrintfPercentSRewriteStub(shellVaddr, callTargetVaddr, resumeVaddr);
+                            } catch (IOException ex) {
+                                throw new RuntimeException(ex);
+                            }
+                        }
+                    });
+
+            patchHookToJmp(ch, elf, hookVaddr, hookLen, body.codeVa);
+        }
+
+        return dst.toFile();
+    }
+
+    private static int sizePrintfPercentSRewriteStub() {
+        // 3 + 7 + 2 + 5 + 5 + 4 bytes literal = 26
+        return 26;
+    }
+
+    private static long percentSRewriteInstanceId(long hookVaddr, long resumeVaddr) {
+        // Deterministic ID for arena de-duplication. Must not depend on PatchPlan.mode.
+        long x = 0x5053524557524954L; // "PSREWRIT" marker
+        x ^= hookVaddr * 0x9e3779b97f4a7c15L;
+        x ^= Long.rotateLeft(resumeVaddr * 0xbf58476d1ce4e5b9L, 13);
+        x ^= (x >>> 33);
+        x *= 0xff51afd7ed558ccdL;
+        x ^= (x >>> 33);
+        x *= 0xc4ceb9fe1a85ec53L;
+        x ^= (x >>> 33);
+        return x;
+    }
+
+    // ---- UI/debug preview helpers (package-private) ----
+
+    static int previewPrintfForceStringChainedSizeBytes() {
+        return X64Shellcode.sizePrintfForceStringChained();
+    }
+
+    static byte[] previewPrintfForceStringChainedBytes(long shellVaddr, long printfTargetVaddr) {
+        return X64Shellcode.buildPrintfForceStringChained(shellVaddr, printfTargetVaddr);
+    }
+
+    static int previewPrintfPercentSRewriteSizeBytes() {
+        return sizePrintfPercentSRewriteStub();
+    }
+
+    static long previewPercentSRewriteInstanceId(long hookVaddr, long resumeVaddr) {
+        return percentSRewriteInstanceId(hookVaddr, resumeVaddr);
+    }
+
+    static byte[] previewPrintfPercentSRewriteBytes(long shellVaddr, long callTargetVaddr, long resumeVaddr) throws IOException {
+        return buildPrintfPercentSRewriteStub(shellVaddr, callTargetVaddr, resumeVaddr);
+    }
+
+    private static byte[] buildPrintfPercentSRewriteStub(long shellVaddr, long callTargetVaddr, long resumeVaddr) throws IOException {
+        final int offLea = 3;
+        final int offCall = 12;
+        final int offJmp = 17;
+        final int offLit = 22;
+
+        long leaNext = shellVaddr + offLea + 7L;
+        long litAddr = shellVaddr + offLit;
+        long litDisp = litAddr - leaNext;
+        if (litDisp < Integer.MIN_VALUE || litDisp > Integer.MAX_VALUE) {
+            throw new IOException("lea rip disp32 out of range");
+        }
+
+        long callNext = shellVaddr + offCall + 5L;
+        long callDisp = callTargetVaddr - callNext;
+        if (callDisp < Integer.MIN_VALUE || callDisp > Integer.MAX_VALUE) {
+            throw new IOException("call rel32 out of range");
+        }
+
+        long jmpNext = shellVaddr + offJmp + 5L;
+        long jmpDisp = resumeVaddr - jmpNext;
+        if (jmpDisp < Integer.MIN_VALUE || jmpDisp > Integer.MAX_VALUE) {
+            throw new IOException("jmp rel32 out of range");
+        }
+
+        ByteBuffer buf = ByteBuffer.allocate(sizePrintfPercentSRewriteStub()).order(ByteOrder.LITTLE_ENDIAN);
+        // mov rsi, rdi
+        buf.put((byte) 0x48).put((byte) 0x89).put((byte) 0xFE);
+        // lea rdi, [rip+disp32]
+        buf.put((byte) 0x48).put((byte) 0x8D).put((byte) 0x3D);
+        buf.putInt((int) litDisp);
+        // xor eax, eax (SysV varargs: AL = #vector regs used)
+        buf.put((byte) 0x31).put((byte) 0xC0);
+        // call rel32
+        buf.put((byte) 0xE8);
+        buf.putInt((int) callDisp);
+        // jmp rel32
+        buf.put((byte) 0xE9);
+        buf.putInt((int) jmpDisp);
+        // "%s\0\0"
+        buf.put((byte) 0x25).put((byte) 0x73).put((byte) 0x00).put((byte) 0x00);
+        return buf.array();
+    }
+
+    private static void patchHookToJmp(FileChannel ch,
+                                       ElfBinary elf,
+                                       long hookElfVaddr,
+                                       int hookLen,
+                                       long targetElfVaddr) throws IOException {
+        if (hookLen < 5) {
+            throw new IOException("hook instruction too short");
+        }
+        long hookOff = mapVaddrToFileOffset(elf, hookElfVaddr);
+        byte[] jmp = PatchChainManager.jmpRel32(hookElfVaddr, targetElfVaddr);
+        ByteBuffer patchBuf = ByteBuffer.allocate(hookLen);
+        patchBuf.put(jmp);
+        for (int i = 5; i < hookLen; i++) {
+            patchBuf.put((byte) 0x90);
+        }
+        patchBuf.flip();
+        ch.write(patchBuf, hookOff);
+    }
+
+    private static long mapVaddrToFileOffset(ElfBinary elf, long vaddr) throws IOException {
+        ProgramHeader seg = elf.findLoadSegmentContainingVaddr(vaddr);
+        if (seg == null) {
+            throw new IOException("missing PT_LOAD for vaddr");
+        }
+        return seg.mapVaddrToFileOffset(vaddr);
+    }
+
+    private static byte[] readBytes(FileChannel ch, long off, int size) throws IOException {
+        ByteBuffer buf = ByteBuffer.allocate(size);
+        int n = ch.read(buf, off);
+        if (n != size) {
+            throw new IOException("short read");
+        }
+        return buf.array();
     }
 
     private static Address resolveResumeAddress(Program program, Address hook) {
@@ -425,14 +758,6 @@ public final class PrintfAutoPatcher {
         return ins.getLength();
     }
 
-    private static int alignUp(int v, int align) {
-        if (align <= 1) {
-            return v;
-        }
-        int mask = align - 1;
-        return (v + mask) & ~mask;
-    }
-
     private static String fmt(Address a) {
         return a == null ? "null" : "0x" + Long.toHexString(a.getOffset());
     }
@@ -443,34 +768,26 @@ public final class PrintfAutoPatcher {
             long delta = toAddr - next;
             return delta >= Integer.MIN_VALUE && delta <= Integer.MAX_VALUE;
         }
+    }
 
-        static byte[] jmpRel32(long fromInsnAddr, long toAddr) throws IOException {
-            if (!fitsRel32(fromInsnAddr, toAddr, 5)) {
-                throw new IOException("jmp rel32 out of range");
-            }
-            long next = fromInsnAddr + 5;
-            int rel = (int) (toAddr - next);
-            return new byte[]{
-                    (byte) 0xE9,
-                    (byte) (rel & 0xff),
-                    (byte) ((rel >>> 8) & 0xff),
-                    (byte) ((rel >>> 16) & 0xff),
-                    (byte) ((rel >>> 24) & 0xff)
-            };
+    private static boolean isLikelyPointer(Program program, Varnode vn) {
+        if (program == null || vn == null) {
+            return false;
         }
+        int ptrSize = program.getDefaultPointerSize();
+        if (ptrSize <= 0) {
+            ptrSize = 8;
+        }
+        return vn.getSize() == ptrSize;
     }
 
     private static final class X64Shellcode {
-        static int sizePrintfForceString() {
-            return buildPrintfForceString(0, 0, 0).length;
+        static int sizePrintfForceStringChained() {
+            return buildPrintfForceStringChained(0, 0).length;
         }
 
-        static int callSiteOffsetPrintfForceString() {
-            return indexOfOpcode(buildPrintfForceString(0, 0, 0), (byte) 0xE8);
-        }
-
-        static int jmpSiteOffsetPrintfForceString() {
-            return indexOfOpcode(buildPrintfForceString(0, 0, 0), (byte) 0xE9);
+        static int callSiteOffsetPrintfForceStringChained() {
+            return indexOfOpcode(buildPrintfForceStringChained(0, 0), (byte) 0xE8);
         }
 
         static int computeRipDisp32ForPercentS(long shellVaddr) {
@@ -488,7 +805,7 @@ public final class PrintfAutoPatcher {
             return (int) delta;
         }
 
-        static byte[] buildPrintfForceString(long shellVaddr, long printfTargetVaddr, long resumeVaddr) {
+        static byte[] buildPrintfForceStringChained(long shellVaddr, long printfTargetVaddr) {
             ByteArray out = new ByteArray(96);
 
             // Preserve minimal registers. 4 pushes keep call-site alignment (rsp%16 stays 8).
@@ -522,10 +839,8 @@ public final class PrintfAutoPatcher {
             out.put((byte) 0x5F);
             out.put((byte) 0x58);
 
-            // jmp resume (rel32)
-            int jmpOff = out.size();
-            out.put((byte) 0xE9);
-            out.putIntLE(0);
+            // ret (back to dispatcher)
+            out.put((byte) 0xC3);
 
             int litOff = out.size();
             out.put((byte) '%');
@@ -546,14 +861,11 @@ public final class PrintfAutoPatcher {
             if (shellVaddr != 0 && printfTargetVaddr != 0) {
                 patchRel32(out, callOff + 1, shellVaddr + callOff, 5, printfTargetVaddr);
             }
-            if (shellVaddr != 0 && resumeVaddr != 0) {
-                patchRel32(out, jmpOff + 1, shellVaddr + jmpOff, 5, resumeVaddr);
-            }
             return out.toByteArray();
         }
 
         private static int leaRipOffset() {
-            byte[] b = buildPrintfForceString(0, 0, 0);
+            byte[] b = buildPrintfForceStringChained(0, 0);
             for (int i = 0; i + 2 < b.length; i++) {
                 if (b[i] == (byte) 0x48 && b[i + 1] == (byte) 0x8D && b[i + 2] == (byte) 0x3D) {
                     return i;
@@ -563,7 +875,7 @@ public final class PrintfAutoPatcher {
         }
 
         private static int literalOffset() {
-            byte[] b = buildPrintfForceString(0, 0, 0);
+            byte[] b = buildPrintfForceStringChained(0, 0);
             for (int i = 0; i + 2 < b.length; i++) {
                 if (b[i] == (byte) '%' && b[i + 1] == (byte) 's' && b[i + 2] == (byte) 0x00) {
                     return i;

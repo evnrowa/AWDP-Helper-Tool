@@ -15,6 +15,10 @@ public class StorageLocation {
     private final Kind kind;
     private final Address base;
     private final long offset;
+    private final long stackOffSigned;
+    private final long rawConstBits;
+    private final int constSizeBytes;
+    private final String baseReg;
     private final Register indexRegister;
     private final long scale;
     private final long displacement;
@@ -29,9 +33,27 @@ public class StorageLocation {
     }
 
     public StorageLocation(Kind kind, Address base, long offset, Register indexRegister, long scale, long displacement, Long displayBaseOffset) {
+        this(kind, base, offset, indexRegister, scale, displacement, displayBaseOffset, offset, 0, 0, null);
+    }
+
+    public StorageLocation(Kind kind,
+                           Address base,
+                           long offset,
+                           Register indexRegister,
+                           long scale,
+                           long displacement,
+                           Long displayBaseOffset,
+                           long stackOffSigned,
+                           long rawConstBits,
+                           int constSizeBytes,
+                           String baseReg) {
         this.kind = kind;
         this.base = base;
         this.offset = offset;
+        this.stackOffSigned = stackOffSigned;
+        this.rawConstBits = rawConstBits;
+        this.constSizeBytes = constSizeBytes;
+        this.baseReg = baseReg;
         this.indexRegister = indexRegister;
         this.scale = scale;
         this.displacement = displacement;
@@ -50,6 +72,18 @@ public class StorageLocation {
         return new StorageLocation(Kind.GLOBAL_PTR, base, 0);
     }
 
+    public static StorageLocation stack(Address base,
+                                        long stackOffSigned,
+                                        long rawConstBits,
+                                        int constSizeBytes,
+                                        String baseReg) {
+        if (DebugFlags.PATCH_DEBUG) {
+            maybeWarnRawBitsUsedAsOffset(stackOffSigned, rawConstBits, constSizeBytes);
+        }
+        return new StorageLocation(Kind.STACK, base, stackOffSigned, null, 1, stackOffSigned, null,
+                stackOffSigned, rawConstBits, constSizeBytes, baseReg);
+    }
+
     public StorageLocation withDisplayBaseOffset(Long displayBaseOffset) {
         if (this.kind == Kind.UNKNOWN) {
             return this;
@@ -57,7 +91,8 @@ public class StorageLocation {
         if (Objects.equals(this.displayBaseOffset, displayBaseOffset)) {
             return this;
         }
-        return new StorageLocation(kind, base, offset, indexRegister, scale, displacement, displayBaseOffset);
+        return new StorageLocation(kind, base, offset, indexRegister, scale, displacement, displayBaseOffset,
+                stackOffSigned, rawConstBits, constSizeBytes, baseReg);
     }
 
     public Kind getKind() {
@@ -75,17 +110,77 @@ public class StorageLocation {
         if (base == null) {
             return "null";
         }
+        if (kind == Kind.STACK) {
+            return "STACK";
+        }
         long off = displayBaseOffset != null ? displayBaseOffset : base.getOffset();
         return "0x" + Long.toHexString(off);
     }
 
     public String formatOffset() {
+        if (kind == Kind.STACK) {
+            return formatSignedHex(stackOffSigned);
+        }
         return "0x" + Long.toHexString(offset);
     }
 
     public long getOffset() {
         return offset;
     }
+
+    public long getStackOffSigned() {
+        return stackOffSigned;
+    }
+
+    public long getRawConstBits() {
+        return rawConstBits;
+    }
+
+    public int getConstSizeBytes() {
+        return constSizeBytes;
+    }
+
+    public String getBaseReg() {
+        return baseReg;
+    }
+
+    private static void maybeWarnRawBitsUsedAsOffset(long stackOffSigned, long rawConstBits, int constSizeBytes) {
+        if (constSizeBytes <= 0) {
+            return;
+        }
+        long signedFromRaw = signExtendRaw(rawConstBits, constSizeBytes);
+        boolean signBitSet = (rawConstBits & (1L << (constSizeBytes * 8 - 1))) != 0;
+        if (signBitSet && stackOffSigned >= 0) {
+            System.err.println("[stack-resolve/v1] raw_bits_used_as_offset raw=0x" + Long.toHexString(rawConstBits) +
+                    " signed=" + formatSignedHex(signedFromRaw) + " caller=" + resolveCaller());
+            return;
+        }
+        if (signedFromRaw != stackOffSigned) {
+            System.err.println("[stack-resolve/v1] raw_bits_used_as_offset raw=0x" + Long.toHexString(rawConstBits) +
+                    " signed=" + formatSignedHex(signedFromRaw) + " caller=" + resolveCaller());
+        }
+    }
+
+    private static long signExtendRaw(long raw, int sizeBytes) {
+        int bits = sizeBytes * 8;
+        if (bits <= 0 || bits >= 64) {
+            return raw;
+        }
+        long signBit = 1L << (bits - 1);
+        long mask = (1L << bits) - 1L;
+        long v = raw & mask;
+        return (v ^ signBit) - signBit;
+    }
+
+    private static String resolveCaller() {
+        StackTraceElement[] st = new Throwable().getStackTrace();
+        if (st == null || st.length < 4) {
+            return "unknown";
+        }
+        StackTraceElement e = st[3];
+        return e.getClassName() + "#" + e.getMethodName();
+    }
+
 
     public Register getIndexRegister() {
         return indexRegister;

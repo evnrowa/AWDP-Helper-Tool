@@ -141,6 +141,27 @@ public final class ElfBinary {
         return null;
     }
 
+    /**
+     * Returns the file offset (sh_offset) of the next section whose offset is strictly greater
+     * than {@code fileOffset}. If none exists, returns {@link Long#MAX_VALUE}.
+     */
+    public long nextSectionOffsetAfter(long fileOffset) {
+        long next = Long.MAX_VALUE;
+        for (Section s : sections) {
+            if (s == null) {
+                continue;
+            }
+            long off = s.offset;
+            if (off <= 0) {
+                continue;
+            }
+            if (off > fileOffset && off < next) {
+                next = off;
+            }
+        }
+        return next;
+    }
+
     public ProgramHeader findLoadSegmentContainingFileRange(long fileOffset, long size) {
         for (ProgramHeader ph : programHeaders) {
             if (ph.type == ProgramHeader.PT_LOAD && ph.containsFileRange(fileOffset, size)) {

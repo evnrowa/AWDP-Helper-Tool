@@ -108,6 +108,12 @@ public final class FormatStringDetector {
             System.out.println("[fmt] call=" + fmt(callAddr) + " format_vn=" + fmtVn);
         }
 
+        // Fast-path (patch eligibility): printf(buf) where the "format" arg is a non-constant C-string pointer.
+        // We intentionally do NOT require stack/global/base/index resolution; any pointer-typed varnode qualifies.
+        PrintfAutoPatcher.ConstCStringCheck constFmt = PrintfAutoPatcher.isProvenConstCString(program, fmtVn);
+        boolean fmtIsPointerTyped = isLikelyPointer(program, fmtVn);
+        boolean simpleRewriteEligible = (callee.kind == CalleeKind.PRINTF) && fmtIsPointerTyped && !constFmt.ok;
+
         StorageLocation storage = sliceAnalyzer.resolveStorage(fmtVn, callOp);
         ResolvedAddress ra = resolvePrintfFormatAddress(program, fmtVn);
         Address resolvedAddr = ra.address;
@@ -127,6 +133,24 @@ public final class FormatStringDetector {
         String blockName = null;
         String memPerms = null;
         String locKind = "UNKNOWN";
+
+        // If eligible, mark as definite+writable so the existing pipeline will produce a patch plan.
+        // This is safe because the rewrite replaces attacker-controlled format parsing with "%s".
+        if (simpleRewriteEligible) {
+            writable = true;
+            definite = true;
+            if (storage != null) {
+                if (storage.getKind() == StorageLocation.Kind.STACK) {
+                    locKind = "STACK";
+                } else if (storage.getKind() == StorageLocation.Kind.GLOBAL_PTR) {
+                    locKind = "HEAP";
+                }
+            }
+            if (resolvedAddr != null) {
+                locKind = "GLOBAL";
+            }
+            reason = "printf format is non-constant pointer; eligible for safe %s rewrite";
+        } else {
 
         if (storage != null && storage.getKind() == StorageLocation.Kind.STACK) {
             writable = true;
@@ -170,6 +194,8 @@ public final class FormatStringDetector {
             reason = "printf format pointer is non-literal but unresolved (SUSPECT)";
         }
 
+        }
+
         if (DebugFlags.PATCH_DEBUG) {
             if (storage != null && storage.getKind() == StorageLocation.Kind.STACK) {
                 System.out.println("[fmt] call=" + fmt(callAddr) + " format_loc=STACK addr=UNKNOWN proof=pcode");
@@ -198,6 +224,18 @@ public final class FormatStringDetector {
                 locKind,
                 reason,
                 storage);
+    }
+
+    private static boolean isLikelyPointer(Program program, Varnode vn) {
+        if (program == null || vn == null) {
+            return false;
+        }
+        int ptrSize = program.getDefaultPointerSize();
+        if (ptrSize <= 0) {
+            ptrSize = 8;
+        }
+        // Register/unique/indirect all show up as varnodes; size match is our fast, architecture-stable proxy.
+        return vn.getSize() == ptrSize;
     }
 
     private static final class ResolvedAddress {

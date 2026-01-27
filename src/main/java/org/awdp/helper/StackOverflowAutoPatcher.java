@@ -7,16 +7,15 @@ import ghidra.program.model.listing.Instruction;
 import ghidra.program.model.listing.Listing;
 import ghidra.program.model.listing.Program;
 import ghidra.program.model.listing.Variable;
-import ghidra.program.model.mem.MemoryBlock;
 import ghidra.program.model.pcode.HighFunction;
-import ghidra.program.model.pcode.HighSymbol;
-import ghidra.program.model.pcode.LocalSymbolMap;
 import ghidra.program.model.pcode.PcodeOp;
 import ghidra.program.model.pcode.PcodeOpAST;
 import ghidra.program.model.pcode.Varnode;
-import ghidra.program.model.scalar.Scalar;
 import ghidra.program.model.data.Array;
+import ghidra.program.model.data.Composite;
 import ghidra.program.model.data.DataType;
+import ghidra.program.model.data.DataTypeComponent;
+import ghidra.program.model.data.TypeDef;
 import ghidra.program.model.symbol.Symbol;
 import ghidra.program.model.symbol.SymbolIterator;
 import ghidra.program.model.symbol.SymbolTable;
@@ -45,6 +44,203 @@ public final class StackOverflowAutoPatcher {
 
     private static final String BUILD_TAG = "STACK_PATCH_DEBUG_BUILD=rbp_intadd_enabled_2025_12_18";
     private static volatile boolean buildTagPrinted = false;
+    private static final boolean PATCH_IR_ENABLE = Boolean.getBoolean("awdp.patchir.enable");
+
+    static int previewChainedBodySizeBytes(PatchPlan plan) {
+        if (plan == null) {
+            return 0;
+        }
+
+        switch (plan.kind) {
+            case MEMCPY_CLAMP_LEN:
+                return X64Shellcode.sizeMemcpyClampLen();
+            case STRCPY_CLAMP_REPMOVSB:
+                return X64Shellcode.sizeStrcpyClampRepMovsb();
+            case SCANF_WIDTH_LIMIT: {
+                int width = Math.max(1, plan.bufSize - 1);
+                return X64Shellcode.sizeScanfWidthLimit(width);
+            }
+            case GETS_TO_READ:
+                return X64Shellcode.sizeSyscallRead(true);
+            case SCANF_S_TO_READ:
+                return X64Shellcode.sizeSyscallRead(false);
+            default:
+                return 0;
+        }
+    }
+
+    static byte[] previewChainedBodyBytes(PatchPlan plan, long shellVaddr, long targetVaddr) throws IOException {
+        if (plan == null) {
+            return new byte[0];
+        }
+
+        switch (plan.kind) {
+            case MEMCPY_CLAMP_LEN:
+                return X64Shellcode.buildMemcpyClampLen(shellVaddr, targetVaddr, plan.resumeElfVaddr, plan.bufSize);
+            case STRCPY_CLAMP_REPMOVSB:
+                return X64Shellcode.buildStrcpyClampRepMovsb(shellVaddr, targetVaddr, plan.resumeElfVaddr, plan.bufSize);
+            case SCANF_WIDTH_LIMIT: {
+                int width = Math.max(1, plan.bufSize - 1);
+                return X64Shellcode.buildScanfWidthLimit(shellVaddr, targetVaddr, plan.resumeElfVaddr, width);
+            }
+            case GETS_TO_READ:
+                return X64Shellcode.buildSyscallRead(shellVaddr, plan.resumeElfVaddr, plan.bufSize, true);
+            case SCANF_S_TO_READ:
+                return X64Shellcode.buildSyscallRead(shellVaddr, plan.resumeElfVaddr, plan.bufSize, false);
+            default:
+                return new byte[0];
+        }
+    }
+
+    /**
+     * Plans a trampoline patch that replaces strcpy(dst, src) with a safe bounded copy:
+     * - clears DF (cld) before REP string ops
+     * - early returns when dst_size==0
+     * - computes src length via repne scasb (no external strlen)
+     * - copies min(strlen(src), dst_size-1) bytes and NUL-terminates
+     * - returns original dst in RAX
+     */
+    public PatchAttempt planStrcpyClampRepMovsb(Program program,
+                                               File originalElf,
+                                               Function function,
+                                               HighFunction highFunction,
+                                               PcodeOpAST callOp,
+                                               Address callAddr,
+                                               PointerSliceAnalyzer sliceAnalyzer) {
+        if (program == null || originalElf == null || function == null || highFunction == null || callOp == null || callAddr == null || sliceAnalyzer == null) {
+            return PatchAttempt.fail("missing input");
+        }
+        maybePrintBuildTag();
+
+        // CALL inputs: [0]=callee, [1]=dst, [2]=src
+        if (callOp.getNumInputs() < 3) {
+            return PatchAttempt.fail("strcpy arg count not supported");
+        }
+        Varnode dstVn = callOp.getInput(1);
+        if (dstVn == null) {
+            return PatchAttempt.fail("missing dst arg");
+        }
+        if (isPointerValueFromLoad(dstVn)) {
+            return PatchAttempt.fail("buf_is_pointer_not_array");
+        }
+
+        BufferInfo buf = resolveBuffer(program, function, highFunction, sliceAnalyzer, callOp, dstVn);
+        if (!buf.ok) {
+            return PatchAttempt.fail(buf.reason);
+        }
+        if (!isTrueArray(buf)) {
+            return PatchAttempt.fail("buf_is_not_true_array");
+        }
+        if (buf.size <= 0) {
+            return PatchAttempt.fail("buf_size_unknown");
+        }
+
+        int hookLen = resolveInstructionLength(program, callAddr);
+        if (hookLen < 5) {
+            return PatchAttempt.fail("hook_too_short");
+        }
+
+        ElfBinary elf;
+        try {
+            elf = ElfBinary.parse(originalElf.toPath());
+        } catch (IOException ex) {
+            return PatchAttempt.fail("ELF parse failed: " + ex.getMessage());
+        }
+        ElfBinary.Section ehFrame = elf.findSection(".eh_frame");
+        if (ehFrame == null || ehFrame.size <= 0 || ehFrame.size > Integer.MAX_VALUE) {
+            return PatchAttempt.fail("missing/invalid .eh_frame");
+        }
+        ProgramHeader load = elf.findLoadSegmentContainingFileRange(ehFrame.offset, ehFrame.size);
+        if (load == null) {
+            return PatchAttempt.fail("missing PT_LOAD containing .eh_frame");
+        }
+
+        long imageBase = program.getImageBase() != null ? program.getImageBase().getOffset() : 0;
+        long elfMinVaddr = elf.minLoadVaddr();
+        long addressDelta;
+        try {
+            addressDelta = Math.subtractExact(imageBase, elfMinVaddr);
+        } catch (ArithmeticException ex) {
+            return PatchAttempt.fail("addressDelta overflow");
+        }
+
+        Address resume = resolveResumeAddress(program, callAddr);
+        if (resume == null) {
+            return PatchAttempt.fail("cannot resolve resume address");
+        }
+        Address target = callOp.getInput(0) != null ? callOp.getInput(0).getAddress() : null;
+        if (target == null) {
+            return PatchAttempt.fail("cannot resolve target");
+        }
+
+        long hookElfVaddr = callAddr.getOffset() - addressDelta;
+        long resumeElfVaddr = resume.getOffset() - addressDelta;
+        long targetElfVaddr = target.getOffset() - addressDelta;
+        if (hookElfVaddr < 0 || resumeElfVaddr < 0 || targetElfVaddr < 0) {
+            return PatchAttempt.fail("address normalization produced negative vaddr");
+        }
+
+        int shellSize;
+        try {
+            shellSize = X64Shellcode.sizeStrcpyClampRepMovsb();
+        } catch (IllegalArgumentException ex) {
+            return PatchAttempt.fail(ex.getMessage());
+        }
+
+        int injectOffInEh = alignUp(0, 8);
+        if ((long) injectOffInEh + (long) shellSize > ehFrame.size) {
+            return PatchAttempt.fail(".eh_frame too small for overwrite injection");
+        }
+        long shellElfVaddr = ehFrame.addr + (long) injectOffInEh;
+        Address ehShell = program.getAddressFactory().getDefaultAddressSpace().getAddress(shellElfVaddr + addressDelta);
+
+        int jmpOff = X64Shellcode.jmpSiteOffsetStrcpyClampRepMovsb();
+        if (jmpOff < 0) {
+            return PatchAttempt.fail("shellcode template missing jmp site");
+        }
+        if (!X64.fitsRel32(shellElfVaddr + jmpOff, resumeElfVaddr, 5) ||
+                !X64.fitsRel32(hookElfVaddr, shellElfVaddr, 5)) {
+            return PatchAttempt.fail("rel32 out of range");
+        }
+
+        PatchPlan plan = new PatchPlan(
+                PatchPlan.Kind.STRCPY_CLAMP_REPMOVSB,
+                callAddr,
+                resume,
+                hookLen,
+                imageBase,
+                addressDelta,
+                hookElfVaddr,
+                resumeElfVaddr,
+                targetElfVaddr,
+                shellElfVaddr,
+                shellSize,
+                null,
+                null,
+                null,
+                null,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                1,
+                ehShell,
+                load,
+                target,
+                0,
+                buf.size,
+                buf.location,
+                buf.stackDisp,
+                buf.globalElfVaddr,
+                0,
+                0,
+                0,
+                0);
+        return PatchAttempt.ok(plan, "STRCPY_CLAMP_REPMOVSB");
+    }
 
     static final class PatchAttempt {
         final PatchPlan plan;
@@ -68,6 +264,8 @@ public final class StackOverflowAutoPatcher {
         public boolean bufOk;
         public String bufLocation;      // STACK / GLOBAL / null
         public Integer bufSize;         // bytes, if known
+        public Integer bufObjectSize;   // full object size, if known
+        public Integer bufRemaining;    // remaining bytes from writeStart, if known
         public String bufSizeProof;     // proof string, if known
         public String bufRejectReason;  // if !bufOk
 
@@ -104,6 +302,18 @@ public final class StackOverflowAutoPatcher {
             maybePrintBuildTag();
             System.err.println("[read] raw_nbyte_vn=" + dumpVn(nbyteVn));
         }
+        StackLayout layout = null;
+        if (site.highFunction != null) {
+            if (DebugFlags.PATCH_DEBUG) {
+                int hfId = System.identityHashCode(site.highFunction);
+                System.err.println("[stacklayout] read_hf_id=" + hfId + " function=" + site.function.getName());
+            }
+            java.util.Set<Long> observedBases = collectObservedStackBases(site.highFunction, program, site.function);
+            layout = StackLayout.fromHighFunction(program, site.function, site.highFunction)
+                    .withObservedStackBases(observedBases);
+        } else if (DebugFlags.PATCH_DEBUG) {
+            System.err.println("[stacklayout] build skipped: highFunction=null");
+        }
         NbyteConst nbc = resolveNbyteConst(nbyteVn);
         out.nbyteConst = nbc.ok;
         out.nbyte = nbc.ok ? nbc.value : null;
@@ -125,6 +335,33 @@ public final class StackOverflowAutoPatcher {
         }
         BufferInfo buf = resolveBuffer(program, site.function, site.highFunction, sliceAnalyzer, site.callOp, bufVn);
         if (!buf.ok) {
+            if ("buf_size_unknown".equals(buf.reason) && layout != null) {
+                StorageLocation loc = sliceAnalyzer.resolveStorage(bufVn, site.callOp);
+                if (loc.getKind() == StorageLocation.Kind.STACK) {
+                    long start = loc.getStackOffSigned();
+                    StackObject local = layout.resolveLocalByStart(start);
+                    if (local != null && local.sizeBytes > 0) {
+                        long remaining = local.endOffsetExclusive() - start;
+                        String hexSize = "0x" + Integer.toHexString(local.sizeBytes);
+                        String hexRemain = remaining > 0 ? ("0x" + Long.toHexString(remaining)) : "0x0";
+                        if (DebugFlags.PATCH_DEBUG) {
+                            System.err.println("[stacklayout] remaining=0x" + Long.toHexString(Math.max(0, remaining)) +
+                                    " nbytes=" + (nbc.ok ? ("0x" + Long.toHexString(nbc.value)) : "?") +
+                                    " overflow=" + (nbc.ok && nbc.value > remaining));
+                        }
+                        out.bufOk = true;
+                        out.bufLocation = "STACK";
+                        out.bufSize = (int) Math.max(0, remaining);
+                        out.bufObjectSize = local.sizeBytes;
+                        out.bufRemaining = (int) Math.max(0, remaining);
+                        out.bufSizeProof = (local.inferred ? "fallback_interval" : "resolved_local") +
+                                ":" + local.name + " obj=" + hexSize + " remain=" + hexRemain +
+                                " start=" + formatSignedHex(start);
+                        out.bufRejectReason = null;
+                        return out;
+                    }
+                }
+            }
             out.bufOk = false;
             out.bufRejectReason = buf.reason;
             // Preserve partial buffer info for reporting (e.g. GLOBAL base with only an upper-bound size).
@@ -136,8 +373,83 @@ public final class StackOverflowAutoPatcher {
         out.bufOk = true;
         out.bufLocation = buf.location;
         out.bufSize = buf.size;
+        out.bufObjectSize = buf.objectSize > 0 ? buf.objectSize : null;
+        out.bufRemaining = buf.remaining > 0 ? buf.remaining : null;
         out.bufSizeProof = buf.sizeProof;
         return out;
+    }
+
+    private static java.util.Set<Long> collectObservedStackBases(HighFunction hf, Program program, Function function) {
+        java.util.Set<Long> bases = new java.util.HashSet<>();
+        if (hf == null) {
+            return bases;
+        }
+        java.util.Iterator<PcodeOpAST> it = hf.getPcodeOps();
+        while (it != null && it.hasNext()) {
+            PcodeOpAST op = it.next();
+            if (op == null) {
+                continue;
+            }
+            int n = op.getNumInputs();
+            for (int i = 0; i < n; i++) {
+                Varnode vn = op.getInput(i);
+                Long off = stackOffsetFromVarnode(program, function, vn);
+                if (off != null) {
+                    bases.add(off);
+                }
+            }
+        }
+        if (DebugFlags.PATCH_DEBUG) {
+            System.err.println("[stacklayout] observed_bases: " + formatSignedOffsetSet(bases));
+        }
+        return bases;
+    }
+
+    private static Long stackOffsetFromVarnode(Program program, Function function, Varnode vn) {
+        if (program == null || function == null || vn == null) {
+            return null;
+        }
+        Address a = vn.getAddress();
+        if (a != null && a.getAddressSpace() != null && a.getAddressSpace().isStackSpace()) {
+            return a.getOffset();
+        }
+        PcodeOp def = vn.getDef();
+        if (def == null || def.getNumInputs() < 2) {
+            return null;
+        }
+        int opc = def.getOpcode();
+        if (opc != PcodeOp.PTRSUB && opc != PcodeOp.INT_ADD && opc != PcodeOp.INT_SUB) {
+            return null;
+        }
+        Varnode base = def.getInput(0);
+        Varnode off = def.getInput(1);
+        if (base == null || off == null || !base.isRegister() || !off.isConstant()) {
+            return null;
+        }
+        Register r = program.getRegister(base);
+        if (r == null || !isLikelyStackBaseRegName(r.getName())) {
+            return null;
+        }
+        long signedOff = signExtendConst(off);
+        return opc == PcodeOp.INT_SUB ? -signedOff : signedOff;
+    }
+
+    private static String formatSignedOffsetSet(java.util.Set<Long> bases) {
+        if (bases == null || bases.isEmpty()) {
+            return "[]";
+        }
+        java.util.ArrayList<Long> list = new java.util.ArrayList<>(bases);
+        java.util.Collections.sort(list);
+        StringBuilder sb = new StringBuilder();
+        sb.append("[");
+        for (int i = 0; i < list.size(); i++) {
+            if (i > 0) {
+                sb.append(", ");
+            }
+            sb.append(formatSignedHex(list.get(i)));
+        }
+        sb.append("]");
+        return sb.toString();
     }
 
     static boolean isLikelyByrefStackAddress(Varnode vn) {
@@ -207,36 +519,38 @@ public final class StackOverflowAutoPatcher {
             return PatchAttempt.fail("buf_is_pointer_not_array");
         }
         BufferInfo buf = resolveBuffer(program, site.function, site.highFunction, sliceAnalyzer, site.callOp, bufVn);
-        boolean heuristicSize = false;
         if (!buf.ok) {
             if ("buf_is_pointer_not_array".equals(buf.reason) && isMallocLikeValue(program, bufVn)) {
                 return PatchAttempt.fail("ptr_buffer_size_unknown_malloc");
             }
-            // TRY heuristic stack buffer size inference (never used to claim SAFE).
-            if ("buf_size_unknown".equals(buf.reason)) {
+            if (DebugFlags.PATCH_DEBUG && "buf_is_pointer_not_array".equals(buf.reason)) {
+                System.err.println("[legacy-branch-hit] buf is pointer not array (resolveBuffer)");
+                dumpDefChain(bufVn, 0);
+            }
+            // If buffer size is unknown, try StackLayout start-based resolution using the same HighFunction.
+            if ("buf_size_unknown".equals(buf.reason) && site.highFunction != null) {
                 StorageLocation loc = sliceAnalyzer.resolveStorage(bufVn, site.callOp);
                 if (loc.getKind() == StorageLocation.Kind.STACK) {
-                    NbyteConst nbc = resolveNbyteConst(nbyteVn);
-                    if (nbc.ok && isLikelyByrefStackAddress(bufVn)) {
-                        StackFrameUtil.FrameInfo frame = StackFrameUtil.analyze(program, site.function);
-                        StackObjectHeuristicScanner.Result h = new StackObjectHeuristicScanner()
-                                .infer(site.function, loc.getOffset(), nbc.value, frame, true);
-                        if (h.ok && nbc.value > (long) h.inferredSizeBytes) {
-                            heuristicSize = true;
-                            buf = BufferInfo.ok("STACK", h.inferredSizeBytes, "heuristic_stack_scan", (int) loc.getOffset(), 0);
-                            if (DebugFlags.PATCH_DEBUG) {
-                                System.err.println("[heuristic] inferred stack buf size=" + h.inferredSizeBytes + " at " + loc);
-                                System.err.println("[patch] generating TRY patch (buf size maybe wrong)");
-                            }
-                        }
+                    StackLayout layout = StackLayout.fromHighFunction(program, site.function, site.highFunction)
+                            .withObservedStackBases(collectObservedStackBases(site.highFunction, program, site.function));
+                    long start = loc.getStackOffSigned();
+                    StackObject local = layout.resolveLocalByStart(start);
+                    if (local != null && local.sizeBytes > 0) {
+                        long remaining = local.endOffsetExclusive() - start;
+                        String hexSize = "0x" + Integer.toHexString(local.sizeBytes);
+                        String hexRemain = remaining > 0 ? ("0x" + Long.toHexString(remaining)) : "0x0";
+                        buf = BufferInfo.ok("STACK",
+                            local.sizeBytes,
+                            local.sizeBytes,
+                            (int) Math.max(0, remaining),
+                                (local.inferred ? "fallback_interval" : "resolved_local") +
+                                        ":" + local.name + " obj=" + hexSize + " remain=" + hexRemain +
+                                        " start=" + formatSignedHex(start),
+                                (int) start, 0);
                     }
                 }
             }
             if (!buf.ok) {
-                if (DebugFlags.PATCH_DEBUG && "buf_is_pointer_not_array".equals(buf.reason)) {
-                    System.err.println("[legacy-branch-hit] buf is pointer not array (resolveBuffer)");
-                    dumpDefChain(bufVn, 0);
-                }
                 return PatchAttempt.fail(buf.reason);
             }
         }
@@ -244,6 +558,14 @@ public final class StackOverflowAutoPatcher {
             return PatchAttempt.fail("buf_is_not_true_array");
         }
         NbyteConst nbyteConst = resolveNbyteConst(nbyteVn);
+        if (DebugFlags.PATCH_DEBUG) {
+            System.err.println("[patch] gate mode=READ_CLAMP_IMM bufSizeKnown=" + (buf.size > 0) +
+                    " bufSize=0x" + Integer.toHexString(Math.max(0, buf.size)) +
+                    " remaining=0x" + Integer.toHexString(Math.max(0, buf.remaining)) +
+                    " nbytes=" + (nbyteConst.ok ? ("0x" + Long.toHexString(nbyteConst.value)) : "?") +
+                    " nbytesProof=" + (nbyteConst.ok ? nbyteConst.proof : "unknown") +
+                    " dst=" + (buf.location != null ? buf.location : "unknown"));
+        }
         if (!nbyteConst.ok) {
             if (DebugFlags.PATCH_DEBUG) {
                 printReadCheck(program, site.function, callAddr, buf, nbyteConst, "REJECT", "nbyte_not_constant");
@@ -342,7 +664,7 @@ public final class StackOverflowAutoPatcher {
                 imm.immOff,
                 imm.immSize,
                 0);
-        return PatchAttempt.ok(plan, heuristicSize ? "READ_CLAMP_IMM_TRY" : "READ_CLAMP_IMM");
+        return PatchAttempt.ok(plan, "READ_CLAMP_IMM");
     }
 
     public PatchAttempt planGetsToRead(Program program,
@@ -442,7 +764,6 @@ public final class StackOverflowAutoPatcher {
         }
 
         BufferInfo buf = resolveBuffer(program, site.function, site.highFunction, sliceAnalyzer, site.callOp, bufVn);
-        boolean heuristicSize = false;
         if (!buf.ok) {
             // For scanf, a pointer-typed slot (char**) is explicitly rejected as pointer-to-pointer.
             if ("buf_is_pointer_not_array".equals(buf.reason)) {
@@ -454,36 +775,24 @@ public final class StackOverflowAutoPatcher {
                     return PatchAttempt.fail("ptr_buffer_size_unknown_malloc");
                 }
             }
-            // TRY heuristic stack buffer size inference (never used to claim SAFE).
-            if ("buf_size_unknown".equals(buf.reason)) {
-                StorageLocation loc = sliceAnalyzer.resolveStorage(bufVn, site.callOp);
-                if (loc.getKind() == StorageLocation.Kind.STACK && isLikelyByrefStackAddress(bufVn)) {
-                    StackFrameUtil.FrameInfo frame = StackFrameUtil.analyze(program, site.function);
-                    StackObjectHeuristicScanner.Result h = new StackObjectHeuristicScanner()
-                            .infer(site.function, loc.getOffset(), 1, frame, true);
-                    if (DebugFlags.PATCH_DEBUG) {
-                        long maxPossible = StackFrameUtil.maxPossibleCapacityBytes(frame, loc.getOffset());
-                        if (frame.hasFramePointer) {
-                            long rbpOff = StackFrameUtil.normalizeStackOffToRbpOff(frame, loc.getOffset());
-                            System.err.println("[stack] raw_stack_off=0x" + Long.toHexString(loc.getOffset()));
-                            System.err.println("[stack] rbp_off=0x" + Long.toHexString(rbpOff) + " (normalized)");
-                        }
-                        System.err.println("[stack] off=STACK:" + formatSignedHex(loc.getOffset()) +
-                                " -> max_possible=0x" + Long.toHexString(maxPossible) +
-                                (frame.hasFramePointer ? " (rbp-relative)" : " (rsp-relative)"));
-                    }
-                    if (h.ok) {
-                        heuristicSize = true;
-                        buf = BufferInfo.ok("STACK", h.inferredSizeBytes, "heuristic_stack_scan", (int) loc.getOffset(), 0);
-                        if (DebugFlags.PATCH_DEBUG) {
-                            System.err.println("[heuristic] inferred stack buf size=" + h.inferredSizeBytes + " at " + loc);
-                            System.err.println("[patch] generating TRY patch (buf size maybe wrong)");
-                        }
-                    }
-                }
-            }
             if (!buf.ok) {
                 return PatchAttempt.fail(buf.reason);
+            }
+        }
+
+        // For "%s", treat the destination as a C-string buffer. If the decompiler has merged
+        // multiple locals into a composite at this exact base, prefer the leading 1-byte array
+        // component at offset 0 (e.g. char buf[0x40]) when present.
+        if (buf.ok && "STACK".equals(buf.location) && site.highFunction != null) {
+            Integer refined = refineScanfStringStackBufferSize(program, site.function, site.highFunction, buf.stackDisp);
+            if (refined != null && refined > 0 && refined != buf.size) {
+                if (DebugFlags.PATCH_DEBUG) {
+                    System.err.println("[scanf] refine stack bufSize " + buf.size + " -> " + refined +
+                            " at " + formatSignedHex(buf.stackDisp));
+                }
+                buf = BufferInfo.ok("STACK", refined, refined, refined,
+                        (buf.sizeProof != null ? (buf.sizeProof + "+leading_byte_array") : "leading_byte_array"),
+                        buf.stackDisp, buf.globalElfVaddr);
             }
         }
         if (!isTrueArray(buf)) {
@@ -564,9 +873,7 @@ public final class StackOverflowAutoPatcher {
             return PatchAttempt.fail("rel32 out of range");
         }
 
-        if (DebugFlags.PATCH_DEBUG && heuristicSize) {
-            System.err.println("[patch] TRY patch, width=" + width);
-        } else if (DebugFlags.PATCH_DEBUG) {
+        if (DebugFlags.PATCH_DEBUG) {
             System.err.println("[patch] width=" + width);
         }
 
@@ -606,7 +913,161 @@ public final class StackOverflowAutoPatcher {
                 0,
                 0,
                 0);
-        return PatchAttempt.ok(plan, heuristicSize ? "SCANF_WIDTH_LIMIT_TRY" : "SCANF_WIDTH_LIMIT");
+        return PatchAttempt.ok(plan, "SCANF_WIDTH_LIMIT");
+    }
+
+    /**
+     * Plans a trampoline patch that clamps memcpy-like length (RDX) to the destination buffer size.
+     *
+     * <p>Hard rules:
+     * <ul>
+     *   <li>Destination buffer size must be deterministically known (no guesses/fallback sizes).</li>
+     *   <li>Only true arrays are patchable (reject pointer buffers).</li>
+     * </ul>
+     */
+    public PatchAttempt planMemcpyClampLen(Program program,
+                                           File originalElf,
+                                           Function function,
+                                           HighFunction highFunction,
+                                           PcodeOpAST callOp,
+                                           Address callAddr,
+                                           PointerSliceAnalyzer sliceAnalyzer) {
+        if (program == null || originalElf == null || function == null || highFunction == null || callOp == null || callAddr == null || sliceAnalyzer == null) {
+            return PatchAttempt.fail("missing input");
+        }
+        maybePrintBuildTag();
+        // CALL inputs: [0]=callee, [1]=dst, [2]=src, [3]=len
+        if (callOp.getNumInputs() < 4) {
+            return PatchAttempt.fail("memcpy arg count not supported");
+        }
+
+        Varnode dstVn = callOp.getInput(1);
+        if (dstVn == null) {
+            return PatchAttempt.fail("missing dst arg");
+        }
+
+        // Reject pointer buffers (e.g. char *dst loaded from memory).
+        if (isPointerValueFromLoad(dstVn)) {
+            return PatchAttempt.fail("buf_is_pointer_not_array");
+        }
+
+        BufferInfo buf = resolveBuffer(program, function, highFunction, sliceAnalyzer, callOp, dstVn);
+        if (!buf.ok) {
+            return PatchAttempt.fail(buf.reason);
+        }
+        if (!isTrueArray(buf)) {
+            return PatchAttempt.fail("buf_is_not_true_array");
+        }
+        if (buf.size <= 0) {
+            return PatchAttempt.fail("buf_size_unknown");
+        }
+
+        int hookLen = resolveInstructionLength(program, callAddr);
+        if (hookLen < 5) {
+            return PatchAttempt.fail("hook_too_short");
+        }
+
+        ElfBinary elf;
+        try {
+            elf = ElfBinary.parse(originalElf.toPath());
+        } catch (IOException ex) {
+            return PatchAttempt.fail("ELF parse failed: " + ex.getMessage());
+        }
+        ElfBinary.Section ehFrame = elf.findSection(".eh_frame");
+        if (ehFrame == null || ehFrame.size <= 0 || ehFrame.size > Integer.MAX_VALUE) {
+            return PatchAttempt.fail("missing/invalid .eh_frame");
+        }
+        ProgramHeader load = elf.findLoadSegmentContainingFileRange(ehFrame.offset, ehFrame.size);
+        if (load == null) {
+            return PatchAttempt.fail("missing PT_LOAD containing .eh_frame");
+        }
+
+        long imageBase = program.getImageBase() != null ? program.getImageBase().getOffset() : 0;
+        long elfMinVaddr = elf.minLoadVaddr();
+        long addressDelta;
+        try {
+            addressDelta = Math.subtractExact(imageBase, elfMinVaddr);
+        } catch (ArithmeticException ex) {
+            return PatchAttempt.fail("addressDelta overflow");
+        }
+
+        Address resume = resolveResumeAddress(program, callAddr);
+        if (resume == null) {
+            return PatchAttempt.fail("cannot resolve resume address");
+        }
+        Address target = callOp.getInput(0) != null ? callOp.getInput(0).getAddress() : null;
+        if (target == null) {
+            return PatchAttempt.fail("cannot resolve target");
+        }
+
+        long hookElfVaddr = callAddr.getOffset() - addressDelta;
+        long resumeElfVaddr = resume.getOffset() - addressDelta;
+        long targetElfVaddr = target.getOffset() - addressDelta;
+        if (hookElfVaddr < 0 || resumeElfVaddr < 0 || targetElfVaddr < 0) {
+            return PatchAttempt.fail("address normalization produced negative vaddr");
+        }
+
+        int shellSize;
+        try {
+            shellSize = X64Shellcode.sizeMemcpyClampLen();
+        } catch (IllegalArgumentException ex) {
+            return PatchAttempt.fail(ex.getMessage());
+        }
+        int injectOffInEh = alignUp(0, 8);
+        if ((long) injectOffInEh + (long) shellSize > ehFrame.size) {
+            return PatchAttempt.fail(".eh_frame too small for overwrite injection");
+        }
+        long shellElfVaddr = ehFrame.addr + (long) injectOffInEh;
+        Address ehShell = program.getAddressFactory().getDefaultAddressSpace().getAddress(shellElfVaddr + addressDelta);
+
+        int callOff = X64Shellcode.callSiteOffsetMemcpyClampLen();
+        int jmpOff = X64Shellcode.jmpSiteOffsetMemcpyClampLen();
+        if (callOff < 0 || jmpOff < 0) {
+            return PatchAttempt.fail("shellcode template missing call/jmp site");
+        }
+        if (!X64.fitsRel32(shellElfVaddr + callOff, targetElfVaddr, 5) ||
+                !X64.fitsRel32(shellElfVaddr + jmpOff, resumeElfVaddr, 5) ||
+                !X64.fitsRel32(hookElfVaddr, shellElfVaddr, 5)) {
+            return PatchAttempt.fail("rel32 out of range");
+        }
+
+        PatchPlan plan = new PatchPlan(
+                PatchPlan.Kind.MEMCPY_CLAMP_LEN,
+                callAddr,
+                resume,
+                hookLen,
+                imageBase,
+                addressDelta,
+                hookElfVaddr,
+                resumeElfVaddr,
+                targetElfVaddr,
+                shellElfVaddr,
+                shellSize,
+                null,
+                null,
+                null,
+                null,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                1,
+                ehShell,
+                load,
+                target,
+                0,
+                buf.size,
+                buf.location,
+                buf.stackDisp,
+                buf.globalElfVaddr,
+                0,
+                0,
+                0,
+                0);
+        return PatchAttempt.ok(plan, "MEMCPY_CLAMP_LEN");
     }
 
     private PatchAttempt planSyscallRead(Program program,
@@ -647,7 +1108,6 @@ public final class StackOverflowAutoPatcher {
             return PatchAttempt.fail("buf_is_pointer_not_array");
         }
         BufferInfo buf = resolveBuffer(program, function, highFunction, sliceAnalyzer, callOp, bufVn);
-        boolean heuristicSize = false;
         if (!buf.ok) {
             if ("buf_is_pointer_not_array".equals(buf.reason) && isMallocLikeValue(program, bufVn)) {
                 return PatchAttempt.fail("ptr_buffer_size_unknown_malloc");
@@ -655,23 +1115,6 @@ public final class StackOverflowAutoPatcher {
             if (DebugFlags.PATCH_DEBUG && "buf_is_pointer_not_array".equals(buf.reason)) {
                 System.err.println("[legacy-branch-hit] buf is pointer not array (resolveBuffer)");
                 dumpDefChain(bufVn, 0);
-            }
-            // For unbounded APIs (gets/scanf("%s")), allow TRY patch when we can infer a heuristic stack size.
-            if ("buf_size_unknown".equals(buf.reason)) {
-                StorageLocation loc = sliceAnalyzer.resolveStorage(bufVn, callOp);
-                if (loc.getKind() == StorageLocation.Kind.STACK && isLikelyByrefStackAddress(bufVn)) {
-                    StackFrameUtil.FrameInfo frame = StackFrameUtil.analyze(program, function);
-                    StackObjectHeuristicScanner.Result h = new StackObjectHeuristicScanner()
-                            .infer(function, loc.getOffset(), 1, frame, true);
-                    if (h.ok) {
-                        heuristicSize = true;
-                        buf = BufferInfo.ok("STACK", h.inferredSizeBytes, "heuristic_stack_scan", (int) loc.getOffset(), 0);
-                        if (DebugFlags.PATCH_DEBUG) {
-                            System.err.println("[heuristic] inferred stack buf size=" + h.inferredSizeBytes + " at " + loc);
-                            System.err.println("[patch] generating TRY patch (buf size maybe wrong)");
-                        }
-                    }
-                }
             }
             if (!buf.ok) {
                 return PatchAttempt.fail(buf.reason);
@@ -774,23 +1217,365 @@ public final class StackOverflowAutoPatcher {
                 0,
                 0,
                 0);
-        return PatchAttempt.ok(plan, heuristicSize ? (kind.name() + "_TRY") : kind.name());
+        return PatchAttempt.ok(plan, kind.name());
     }
 
     public File applyPatch(File originalElf, PatchPlan plan) throws IOException {
         if (originalElf == null || plan == null) {
             throw new IOException("missing input");
         }
-        if (plan.kind == PatchPlan.Kind.READ_CLAMP_IMM) {
+        if (plan.kind == PatchPlan.Kind.READ_CLAMP_IMM || plan.kind == PatchPlan.Kind.MEMCPY_CLAMP_IMM) {
             return applyReadClamp(originalElf, plan);
         }
         if (plan.kind == PatchPlan.Kind.SCANF_WIDTH_LIMIT) {
             return applyTrampolineScanfWidthLimit(originalElf, plan);
         }
+        if (plan.kind == PatchPlan.Kind.MEMCPY_CLAMP_LEN) {
+            return applyTrampolineMemcpyClampLen(originalElf, plan);
+        }
+        if (plan.kind == PatchPlan.Kind.STRCPY_CLAMP_REPMOVSB) {
+            return applyTrampolineStrcpyClampRepMovsb(originalElf, plan);
+        }
         if (plan.kind != PatchPlan.Kind.GETS_TO_READ && plan.kind != PatchPlan.Kind.SCANF_S_TO_READ) {
             throw new IOException("wrong patch plan kind");
         }
         return applyTrampolineSyscallRead(originalElf, plan);
+    }
+
+    private File applyTrampolineStrcpyClampRepMovsb(File originalElf, PatchPlan plan) throws IOException {
+        Path src = originalElf.toPath();
+        Path dst = src.resolveSibling(originalElf.getName() + "_patch");
+        Files.copy(src, dst, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.COPY_ATTRIBUTES);
+
+        ElfBinary elf = ElfBinary.parse(dst);
+        ElfBinary.Section ehFrame = elf.findSection(".eh_frame");
+        if (ehFrame == null) {
+            throw new IOException("missing .eh_frame section");
+        }
+        ProgramHeader load = elf.findLoadSegmentContainingFileRange(ehFrame.offset, ehFrame.size);
+        if (load == null) {
+            throw new IOException("missing PT_LOAD for .eh_frame");
+        }
+        if (load.index != plan.loadSegment.index) {
+            throw new IOException("PT_LOAD mismatch for .eh_frame");
+        }
+
+        EhFramePatchArena.ArenaBounds arenaBounds = EhFramePatchArena.computeBounds(elf, ehFrame);
+
+        long hookVaddr = plan.hookElfVaddr;
+        long resumeVaddr = plan.resumeElfVaddr;
+        long targetVaddr = plan.freeElfVaddr;
+        if (targetVaddr == 0 && plan.freeTarget != null) {
+            targetVaddr = plan.freeTarget.getOffset() - plan.addressDelta;
+        }
+        if (targetVaddr <= 0) {
+            throw new IOException("cannot resolve strcpy target vaddr");
+        }
+
+        final long targetVaddrFinal = targetVaddr;
+        final long resumeVaddrFinal = resumeVaddr;
+
+        int hookLen = plan.hookInstructionLength;
+        if (hookLen < 5) {
+            throw new IOException("hook instruction too short");
+        }
+
+        ProgramHeader hookSeg = elf.findLoadSegmentContainingVaddr(hookVaddr);
+        if (hookSeg == null) {
+            throw new IOException("cannot map hook address to file");
+        }
+        long hookFileOff = hookSeg.mapVaddrToFileOffset(hookVaddr);
+
+        long instanceId = PatchChainManager.patchInstanceId(plan);
+
+        try (FileChannel ch = FileChannel.open(dst, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+            // (1) Ensure the PT_LOAD flags that map .eh_frame include RX (PF_R|PF_X, no PF_W).
+            int desiredFlags = (load.flags | ProgramHeader.PF_R | ProgramHeader.PF_X) & ~ProgramHeader.PF_W;
+            if (desiredFlags != load.flags) {
+                ByteBuffer flagsBuf = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN);
+                flagsBuf.putInt(desiredFlags).flip();
+                ch.write(flagsBuf, load.flagsFieldFileOffset());
+            }
+
+            // (2) Append patch body as a single arena entry.
+            EhFramePatchArena.AllocResult body = EhFramePatchArena.append(ch, ehFrame, arenaBounds, instanceId,
+                    new EhFramePatchArena.PayloadBuilder() {
+                        @Override
+                        public int size() {
+                            return X64Shellcode.sizeStrcpyClampRepMovsb();
+                        }
+
+                        @Override
+                        public byte[] build(long shellVaddr) throws IOException {
+                            return X64Shellcode.buildStrcpyClampRepMovsb(shellVaddr, targetVaddrFinal, resumeVaddrFinal, plan.bufSize);
+                        }
+                    });
+
+            // (3) Overwrite the original call with a rel32 jmp to the injected stub.
+            byte[] jmp = X64.jmpRel32(hookVaddr, body.codeVa);
+            ByteBuffer patchBuf = ByteBuffer.allocate(hookLen);
+            patchBuf.put(jmp);
+            for (int i = 5; i < hookLen; i++) {
+                patchBuf.put((byte) 0x90);
+            }
+            patchBuf.flip();
+            ch.write(patchBuf, hookFileOff);
+        }
+
+        return dst.toFile();
+    }
+
+    /**
+     * Plans an in-place patch that rewrites the immediate length fed into RDX for memcpy-like calls.
+     *
+     * <p>Hard rules:
+     * <ul>
+     *   <li>Destination buffer size must be deterministically known (no guesses/fallback sizes).</li>
+     *   <li>Length must be a constant that is materialized as an immediate into RDX.</li>
+     *   <li>No trampolines and no control-flow changes.</li>
+     * </ul>
+     */
+    public PatchAttempt planMemcpyClampImm(Program program,
+                                          File originalElf,
+                                          Function function,
+                                          HighFunction highFunction,
+                                          PcodeOpAST callOp,
+                                          Address callAddr,
+                                          PointerSliceAnalyzer sliceAnalyzer) {
+        if (program == null || originalElf == null || function == null || highFunction == null || callOp == null || callAddr == null || sliceAnalyzer == null) {
+            return PatchAttempt.fail("missing input");
+        }
+        maybePrintBuildTag();
+        // CALL inputs: [0]=callee, [1]=dst, [2]=src, [3]=len
+        if (callOp.getNumInputs() < 4) {
+            return PatchAttempt.fail("memcpy arg count not supported");
+        }
+
+        Varnode dstVn = callOp.getInput(1);
+        Varnode lenVn = callOp.getInput(3);
+        if (dstVn == null) {
+            return PatchAttempt.fail("missing dst arg");
+        }
+        if (lenVn == null) {
+            return PatchAttempt.fail("len_not_constant");
+        }
+
+        // Reject pointer buffers.
+        if (isPointerValueFromLoad(dstVn)) {
+            return PatchAttempt.fail("buf_is_pointer_not_array");
+        }
+
+        BufferInfo buf = resolveBuffer(program, function, highFunction, sliceAnalyzer, callOp, dstVn);
+        if (!buf.ok) {
+            return PatchAttempt.fail(buf.reason);
+        }
+        if (!isTrueArray(buf)) {
+            return PatchAttempt.fail("buf_is_not_true_array");
+        }
+        if (buf.size <= 0) {
+            return PatchAttempt.fail("buf_size_unknown");
+        }
+
+        Long constLen = LenUserControlAnalyzer.tryEvalConstForMemcpyLen(lenVn);
+        if (constLen == null) {
+            return PatchAttempt.fail("len_not_constant");
+        }
+        if (constLen < 0) {
+            // Unsigned wrap => huge; we cannot safely rewrite to a meaningful value without proving the original immediate.
+            return PatchAttempt.fail("len_not_constant");
+        }
+        if (constLen <= buf.size) {
+            return PatchAttempt.fail("len_leq_buf_size");
+        }
+
+        int hookLen = resolveInstructionLength(program, callAddr);
+        if (hookLen < 5) {
+            return PatchAttempt.fail("hook_too_short");
+        }
+
+        ElfBinary elf;
+        try {
+            elf = ElfBinary.parse(originalElf.toPath());
+        } catch (IOException ex) {
+            return PatchAttempt.fail("ELF parse failed: " + ex.getMessage());
+        }
+
+        long imageBase = program.getImageBase() != null ? program.getImageBase().getOffset() : 0;
+        long elfMinVaddr = elf.minLoadVaddr();
+        long addressDelta;
+        try {
+            addressDelta = Math.subtractExact(imageBase, elfMinVaddr);
+        } catch (ArithmeticException ex) {
+            return PatchAttempt.fail("addressDelta overflow");
+        }
+        long hookElfVaddr = callAddr.getOffset() - addressDelta;
+        if (hookElfVaddr < 0) {
+            return PatchAttempt.fail("address normalization produced negative vaddr");
+        }
+
+        ClampImm imm = findRdxImmDef(program, callAddr);
+        if (!imm.ok) {
+            return PatchAttempt.fail("len_not_constant");
+        }
+        if ((imm.value & 0xffff_ffffL) != (constLen & 0xffff_ffffL)) {
+            return PatchAttempt.fail("len_not_constant");
+        }
+
+        long clampElfVaddr = imm.insnAddr.getOffset() - addressDelta;
+        if (clampElfVaddr < 0) {
+            return PatchAttempt.fail("address normalization produced negative vaddr");
+        }
+
+        Address resume = resolveResumeAddress(program, callAddr);
+        long resumeElfVaddr = resume.getOffset() - addressDelta;
+        if (resumeElfVaddr < 0) {
+            return PatchAttempt.fail("address normalization produced negative vaddr");
+        }
+
+        PatchPlan plan = new PatchPlan(
+            PatchPlan.Kind.MEMCPY_CLAMP_IMM,
+            callAddr,
+            resume,
+            hookLen,
+            imageBase,
+            addressDelta,
+            hookElfVaddr,
+            resumeElfVaddr,
+            0,
+            0,
+            0,
+            null,
+            null,
+            PatchPlan.StoreClearMode.BY_INDEX,
+            null,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            null,
+            null,
+            null,
+            0,
+            buf.size,
+            buf.location,
+            buf.stackDisp,
+            buf.globalElfVaddr,
+            clampElfVaddr,
+            imm.immOff,
+            imm.immSize,
+            0);
+        return PatchAttempt.ok(plan, "MEMCPY_CLAMP_IMM");
+    }
+
+    private File applyTrampolineMemcpyClampLen(File originalElf, PatchPlan plan) throws IOException {
+        Path src = originalElf.toPath();
+        Path dst = src.resolveSibling(originalElf.getName() + "_patch");
+        Files.copy(src, dst, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.COPY_ATTRIBUTES);
+
+        ElfBinary elf = ElfBinary.parse(dst);
+        ElfBinary.Section ehFrame = elf.findSection(".eh_frame");
+        if (ehFrame == null) {
+            throw new IOException("missing .eh_frame section");
+        }
+        ProgramHeader load = elf.findLoadSegmentContainingFileRange(ehFrame.offset, ehFrame.size);
+        if (load == null) {
+            throw new IOException("missing PT_LOAD for .eh_frame");
+        }
+        if (load.index != plan.loadSegment.index) {
+            throw new IOException("PT_LOAD mismatch for .eh_frame");
+        }
+
+        EhFramePatchArena.ArenaBounds arenaBounds = EhFramePatchArena.computeBounds(elf, ehFrame);
+
+        long hookVaddr = plan.hookElfVaddr;
+        long resumeVaddr = plan.resumeElfVaddr;
+        long targetVaddr = plan.freeElfVaddr;
+        if (targetVaddr == 0 && plan.freeTarget != null) {
+            targetVaddr = plan.freeTarget.getOffset() - plan.addressDelta;
+        }
+        if (targetVaddr <= 0) {
+            throw new IOException("cannot resolve memcpy target vaddr");
+        }
+
+        final long targetVaddrFinal = targetVaddr;
+        final long resumeVaddrFinal = resumeVaddr;
+
+        int hookLen = plan.hookInstructionLength;
+        if (hookLen < 5) {
+            throw new IOException("hook instruction too short");
+        }
+
+        ProgramHeader hookSeg = elf.findLoadSegmentContainingVaddr(hookVaddr);
+        if (hookSeg == null) {
+            throw new IOException("cannot map hook address to file");
+        }
+        long hookFileOff = hookSeg.mapVaddrToFileOffset(hookVaddr);
+
+        long instanceId = PatchChainManager.patchInstanceId(plan);
+
+        final org.awdp.helper.patchir.PatchBackend irBackend;
+        final org.awdp.helper.patchir.ArchTraits irTraits;
+        if (PATCH_IR_ENABLE) {
+            org.awdp.helper.patchir.PatchRouter.RouteResult route = new org.awdp.helper.patchir.PatchRouter().route(null, elf);
+            if (!route.isOk()) {
+                throw new IOException("patch-ir route failed: " + route.reason);
+            }
+            irBackend = route.backend;
+            irTraits = route.traits;
+        } else {
+            irBackend = null;
+            irTraits = null;
+        }
+
+        try (FileChannel ch = FileChannel.open(dst, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+            // (1) Ensure the PT_LOAD flags that map .eh_frame include RX (PF_R|PF_X, no PF_W).
+            int desiredFlags = (load.flags | ProgramHeader.PF_R | ProgramHeader.PF_X) & ~ProgramHeader.PF_W;
+            if (desiredFlags != load.flags) {
+                ByteBuffer flagsBuf = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN);
+                flagsBuf.putInt(desiredFlags).flip();
+                ch.write(flagsBuf, load.flagsFieldFileOffset());
+            }
+
+            // (2) Append patch body as a single arena entry (minimal: no dispatcher/node chain).
+            EhFramePatchArena.AllocResult body = EhFramePatchArena.append(ch, ehFrame, arenaBounds, instanceId,
+                    new EhFramePatchArena.PayloadBuilder() {
+                        @Override
+                        public int size() {
+                            if (PATCH_IR_ENABLE) {
+                                org.awdp.helper.patchir.PatchIrProgram ir = org.awdp.helper.patchir.PatchIrBuilder
+                                        .buildMemcpyClampLen(plan, targetVaddrFinal, resumeVaddrFinal);
+                                return irBackend.estimateSize(ir, irTraits);
+                            }
+                            return X64Shellcode.sizeMemcpyClampLen();
+                        }
+
+                        @Override
+                        public byte[] build(long shellVaddr) throws IOException {
+                            if (PATCH_IR_ENABLE) {
+                                org.awdp.helper.patchir.PatchIrProgram ir = org.awdp.helper.patchir.PatchIrBuilder
+                                        .buildMemcpyClampLen(plan, targetVaddrFinal, resumeVaddrFinal);
+                                return irBackend.emit(ir, irTraits, shellVaddr).body;
+                            }
+                            return X64Shellcode.buildMemcpyClampLen(shellVaddr, targetVaddrFinal, resumeVaddrFinal, plan.bufSize);
+                        }
+                    });
+
+            // (3) Overwrite the original call with a rel32 jmp to the injected stub.
+            byte[] jmp = X64.jmpRel32(hookVaddr, body.codeVa);
+            ByteBuffer patchBuf = ByteBuffer.allocate(hookLen);
+            patchBuf.put(jmp);
+            for (int i = 5; i < hookLen; i++) {
+                patchBuf.put((byte) 0x90);
+            }
+            patchBuf.flip();
+            ch.write(patchBuf, hookFileOff);
+        }
+
+        return dst.toFile();
     }
 
     private File applyTrampolineScanfWidthLimit(File originalElf, PatchPlan plan) throws IOException {
@@ -811,8 +1596,9 @@ public final class StackOverflowAutoPatcher {
             throw new IOException("PT_LOAD mismatch for .eh_frame");
         }
 
+        EhFramePatchArena.ArenaBounds arenaBounds = EhFramePatchArena.computeBounds(elf, ehFrame);
+
         long hookVaddr = plan.hookElfVaddr;
-        long shellVaddr = plan.shellcodeElfVaddr;
         long resumeVaddr = plan.resumeElfVaddr;
         long targetVaddr = plan.freeElfVaddr;
         if (targetVaddr == 0 && plan.freeTarget != null) {
@@ -822,45 +1608,48 @@ public final class StackOverflowAutoPatcher {
             throw new IOException("cannot resolve scanf target vaddr");
         }
 
+        final long targetVaddrFinal = targetVaddr;
+        final long resumeVaddrFinal = resumeVaddr;
+
+        int hookLen = plan.hookInstructionLength;
+        if (hookLen < 5) {
+            throw new IOException("hook instruction too short");
+        }
+
         ProgramHeader hookSeg = elf.findLoadSegmentContainingVaddr(hookVaddr);
         if (hookSeg == null) {
             throw new IOException("cannot map hook address to file");
         }
-        ProgramHeader shellSeg = elf.findLoadSegmentContainingVaddr(shellVaddr);
-        if (shellSeg == null || shellSeg.index != load.index) {
-            throw new IOException(".eh_frame injection is not within expected PT_LOAD");
-        }
-
         long hookFileOff = hookSeg.mapVaddrToFileOffset(hookVaddr);
-        long shellFileOff = shellSeg.mapVaddrToFileOffset(shellVaddr);
-        int injectOffInEh = (int) (shellVaddr - ehFrame.addr);
-        if (injectOffInEh < 0) {
-            throw new IOException("shellcode vaddr is before .eh_frame");
-        }
-        long shellFileOffBySection = ehFrame.offset + (long) injectOffInEh;
-        if (shellFileOffBySection != shellFileOff) {
-            throw new IOException("shellcode file offset mapping mismatch for .eh_frame");
-        }
 
-        int width = Math.max(1, plan.bufSize - 1);
-        byte[] shellcode = X64Shellcode.buildScanfWidthLimit(shellVaddr, targetVaddr, resumeVaddr, width);
+        final int widthFinal = Math.max(1, plan.bufSize - 1);
+        long instanceId = PatchChainManager.patchInstanceId(plan);
 
         try (FileChannel ch = FileChannel.open(dst, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
-            // (1) Inject shellcode into .eh_frame (overwrite-content policy).
-            ch.write(ByteBuffer.wrap(shellcode), shellFileOff);
-
-            // (2) Modify the PT_LOAD flags that map .eh_frame to RX (PF_R|PF_X, no PF_W).
-            int newFlags = (load.flags | ProgramHeader.PF_R | ProgramHeader.PF_X) & ~ProgramHeader.PF_W;
-            ByteBuffer flagsBuf = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN);
-            flagsBuf.putInt(newFlags).flip();
-            ch.write(flagsBuf, load.flagsFieldFileOffset());
-
-            // (3) Overwrite the original call with a rel32 jmp to the injected shellcode.
-            int hookLen = plan.hookInstructionLength;
-            if (hookLen < 5) {
-                throw new IOException("hook instruction too short");
+            // (1) Ensure the PT_LOAD flags that map .eh_frame include RX (PF_R|PF_X, no PF_W).
+            int desiredFlags = (load.flags | ProgramHeader.PF_R | ProgramHeader.PF_X) & ~ProgramHeader.PF_W;
+            if (desiredFlags != load.flags) {
+                ByteBuffer flagsBuf = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN);
+                flagsBuf.putInt(desiredFlags).flip();
+                ch.write(flagsBuf, load.flagsFieldFileOffset());
             }
-            byte[] jmp = X64.jmpRel32(hookVaddr, shellVaddr);
+
+            // (2) Append patch body as a single arena entry (minimal: no dispatcher/node chain).
+            EhFramePatchArena.AllocResult body = EhFramePatchArena.append(ch, ehFrame, arenaBounds, instanceId,
+                    new EhFramePatchArena.PayloadBuilder() {
+                        @Override
+                        public int size() {
+                            return X64Shellcode.sizeScanfWidthLimit(widthFinal);
+                        }
+
+                        @Override
+                        public byte[] build(long shellVaddr) throws IOException {
+                            return X64Shellcode.buildScanfWidthLimit(shellVaddr, targetVaddrFinal, resumeVaddrFinal, widthFinal);
+                        }
+                    });
+
+            // (3) Overwrite the original call with a rel32 jmp to the injected stub.
+            byte[] jmp = X64.jmpRel32(hookVaddr, body.codeVa);
             ByteBuffer patchBuf = ByteBuffer.allocate(hookLen);
             patchBuf.put(jmp);
             for (int i = 5; i < hookLen; i++) {
@@ -917,49 +1706,50 @@ public final class StackOverflowAutoPatcher {
             throw new IOException("PT_LOAD mismatch for .eh_frame");
         }
 
+        EhFramePatchArena.ArenaBounds arenaBounds = EhFramePatchArena.computeBounds(elf, ehFrame);
+
         long hookVaddr = plan.hookElfVaddr;
-        long shellVaddr = plan.shellcodeElfVaddr;
         long resumeVaddr = plan.resumeElfVaddr;
+
+        int hookLen = plan.hookInstructionLength;
+        if (hookLen < 5) {
+            throw new IOException("hook instruction too short");
+        }
 
         ProgramHeader hookSeg = elf.findLoadSegmentContainingVaddr(hookVaddr);
         if (hookSeg == null) {
             throw new IOException("cannot map hook address to file");
         }
-        ProgramHeader shellSeg = elf.findLoadSegmentContainingVaddr(shellVaddr);
-        if (shellSeg == null || shellSeg.index != load.index) {
-            throw new IOException(".eh_frame injection is not within expected PT_LOAD");
-        }
-
         long hookFileOff = hookSeg.mapVaddrToFileOffset(hookVaddr);
-        long shellFileOff = shellSeg.mapVaddrToFileOffset(shellVaddr);
-        int injectOffInEh = (int) (shellVaddr - ehFrame.addr);
-        if (injectOffInEh < 0) {
-            throw new IOException("shellcode vaddr is before .eh_frame");
-        }
-        long shellFileOffBySection = ehFrame.offset + (long) injectOffInEh;
-        if (shellFileOffBySection != shellFileOff) {
-            throw new IOException("shellcode file offset mapping mismatch for .eh_frame");
-        }
 
         boolean bufInRdi = plan.kind == PatchPlan.Kind.GETS_TO_READ;
-        byte[] shellcode = X64Shellcode.buildSyscallRead(shellVaddr, resumeVaddr, plan.bufSize, bufInRdi);
+        long instanceId = PatchChainManager.patchInstanceId(plan);
 
         try (FileChannel ch = FileChannel.open(dst, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
-            if ((long) injectOffInEh + (long) shellcode.length > ehFrame.size) {
-                throw new IOException("shellcode placement out of .eh_frame bounds");
+            // (1) Ensure the PT_LOAD flags that map .eh_frame include RX (PF_R|PF_X, no PF_W).
+            int desiredFlags = (load.flags | ProgramHeader.PF_R | ProgramHeader.PF_X) & ~ProgramHeader.PF_W;
+            if (desiredFlags != load.flags) {
+                ByteBuffer flagsBuf = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN);
+                flagsBuf.putInt(desiredFlags).flip();
+                ch.write(flagsBuf, load.flagsFieldFileOffset());
             }
-            ch.write(ByteBuffer.wrap(shellcode), shellFileOffBySection);
 
-            int newFlags = (load.flags | ProgramHeader.PF_R | ProgramHeader.PF_X) & ~ProgramHeader.PF_W;
-            ByteBuffer flagsBuf = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN);
-            flagsBuf.putInt(newFlags).flip();
-            ch.write(flagsBuf, load.flagsFieldFileOffset());
+            // (2) Append patch body as a single arena entry (minimal: no dispatcher/node chain).
+            EhFramePatchArena.AllocResult body = EhFramePatchArena.append(ch, ehFrame, arenaBounds, instanceId,
+                    new EhFramePatchArena.PayloadBuilder() {
+                        @Override
+                        public int size() {
+                            return X64Shellcode.sizeSyscallRead(bufInRdi);
+                        }
 
-            int hookLen = plan.hookInstructionLength;
-            if (hookLen < 5) {
-                throw new IOException("hook instruction too short");
-            }
-            byte[] jmp = X64.jmpRel32(hookVaddr, shellVaddr);
+                        @Override
+                        public byte[] build(long shellVaddr) throws IOException {
+                            return X64Shellcode.buildSyscallRead(shellVaddr, resumeVaddr, plan.bufSize, bufInRdi);
+                        }
+                    });
+
+            // (3) Overwrite the original call with a rel32 jmp to the injected stub.
+            byte[] jmp = X64.jmpRel32(hookVaddr, body.codeVa);
             ByteBuffer patchBuf = ByteBuffer.allocate(hookLen);
             patchBuf.put(jmp);
             for (int i = 5; i < hookLen; i++) {
@@ -978,6 +1768,7 @@ public final class StackOverflowAutoPatcher {
         return checkScanfPercentSOnly(fmt).ok;
     }
 
+    @SuppressWarnings("unused")
     private static String readCString(Program program, Address addr, int max) {
         if (program == null || addr == null || max <= 0) {
             return null;
@@ -1028,6 +1819,7 @@ public final class StackOverflowAutoPatcher {
         return false;
     }
 
+    @SuppressWarnings("unused")
     private static boolean hasNonZeroOffset(Varnode vn, HashSet<Varnode> seen) {
         if (vn == null || !seen.add(vn)) {
             return false;
@@ -1075,9 +1867,9 @@ public final class StackOverflowAutoPatcher {
         if (stackExpr != null) {
             BufferInfo b = resolveStackObject(program, function, highFunction, stackExpr.stackOff, stackExpr.proof, stackExpr.allowEstimate);
             if (DebugFlags.PATCH_DEBUG) {
-                System.err.printf("[stack-resolve] isStack=%s off=0x%x size=%s proof=%s%n",
+                System.err.printf("[stack-resolve/v2] isStack=%s off=%s size=%s proof=%s%n",
                         true,
-                        stackExpr.stackOff,
+                        formatSignedHex(stackExpr.stackOff),
                         (b != null && b.ok) ? ("0x" + Integer.toHexString(b.size)) : "?",
                         (b != null && b.ok) ? (stackExpr.proof + "+" + b.sizeProof) : stackExpr.proof);
             }
@@ -1086,11 +1878,12 @@ public final class StackOverflowAutoPatcher {
 
         StorageLocation loc = sliceAnalyzer.resolveStorage(bufVn, callOp);
         if (loc.getKind() == StorageLocation.Kind.STACK) {
-            BufferInfo b = resolveStackObject(program, function, highFunction, loc.getOffset(), "slice_stack", true);
+            long stackOff = loc.getStackOffSigned();
+            BufferInfo b = resolveStackObject(program, function, highFunction, stackOff, "slice_stack", true);
             if (DebugFlags.PATCH_DEBUG) {
-                System.err.printf("[stack-resolve] isStack=%s off=0x%x size=%s proof=%s%n",
+                System.err.printf("[stack-resolve/v2] isStack=%s off=%s size=%s proof=%s%n",
                         true,
-                        loc.getOffset(),
+                        formatSignedHex(stackOff),
                         (b != null && b.ok) ? ("0x" + Integer.toHexString(b.size)) : "?",
                         (b != null && b.ok) ? ("slice_stack+" + b.sizeProof) : "slice_stack");
             }
@@ -1100,7 +1893,7 @@ public final class StackOverflowAutoPatcher {
             return resolveGlobalArray(program, loc);
         }
         if (DebugFlags.PATCH_DEBUG) {
-            System.err.println("[stack-resolve] isStack=false proof=resolveBuffer_fallback_to_non_stack");
+            System.err.println("[stack-resolve/v2] isStack=false proof=resolveBuffer_fallback_to_non_stack");
         }
         return BufferInfo.no("buf_is_pointer_not_array");
     }
@@ -1110,7 +1903,7 @@ public final class StackOverflowAutoPatcher {
             return false;
         }
         if (loc.getKind() == StorageLocation.Kind.STACK) {
-            long stackOff = loc.getOffset();
+            long stackOff = loc.getStackOffSigned();
             try {
                 Variable[] vars = function.getStackFrame().getStackVariables();
                 for (Variable v : vars) {
@@ -1141,23 +1934,47 @@ public final class StackOverflowAutoPatcher {
             return BufferInfo.no("buf_size_unknown");
         }
 
-        HighLocal best = resolveHighLocalAtStackOffset(highFunction, stackOff);
-        if (best != null) {
-            if (best.sizeBytes <= 0) {
-                return BufferInfo.no("buf_size_unknown");
-            }
-            if (DebugFlags.PATCH_DEBUG) {
-                System.err.println("[read] resolved STACK:" + formatSignedHex(stackOff) + " -> local " +
-                        (best.name != null ? best.name : "unknown") + ", size=" + best.sizeBytes);
-            }
-            return BufferInfo.ok("STACK", best.sizeBytes, "high_local_symbol", (int) stackOff, 0);
-        }
-        // When HighFunction is available but no precise local symbol matches this stack address,
-        // do not guess sizes for read() overflow decisions. Precision > recall.
+        // Hard requirement: stack write sinks must resolve the destination via the existing
+        // stack object analyzer (StackLayout). Do not use scalar pseudo-locals.
         if (highFunction != null) {
+            StackLayout layout = StackLayout.fromHighFunction(program, function, highFunction);
+            StackObject best = null;
+            if (layout != null && !layout.isEmpty()) {
+                for (StackObject obj : layout.getObjects()) {
+                    if (obj == null || obj.inferred || obj.sizeBytes <= 0) {
+                        continue;
+                    }
+                    if (obj.stackOffset != stackOff) {
+                        continue;
+                    }
+                    if (best == null) {
+                        best = obj;
+                        continue;
+                    }
+                    // Prefer array-typed locals, then prefer the most specific exact-base object.
+                    boolean objIsArray = obj.dataType instanceof Array;
+                    boolean bestIsArray = best.dataType instanceof Array;
+                    if (objIsArray && !bestIsArray) {
+                        best = obj;
+                        continue;
+                    }
+                    if (objIsArray == bestIsArray && obj.sizeBytes < best.sizeBytes) {
+                        best = obj;
+                    }
+                }
+            }
+            if (best != null) {
+                if (DebugFlags.PATCH_DEBUG) {
+                    System.err.println("[read] resolved STACK:" + formatSignedHex(stackOff) + " -> local " +
+                            (best.name != null ? best.name : "unknown") + ", size=" + best.sizeBytes);
+                }
+                return BufferInfo.ok("STACK", best.sizeBytes, best.sizeBytes, best.sizeBytes,
+                        "stacklayout_local", (int) stackOff, 0);
+            }
+            // When HighFunction is available but no precise local symbol matches this stack address,
+            // do not guess sizes for overflow decisions. Precision > recall.
             return BufferInfo.no("buf_size_unknown");
         }
-
         try {
             Variable[] vars = function.getStackFrame().getStackVariables();
             for (Variable v : vars) {
@@ -1179,82 +1996,20 @@ public final class StackOverflowAutoPatcher {
                         if (len <= 0 || es <= 0) {
                             return BufferInfo.no("buf_size_unknown");
                         }
-                        return BufferInfo.ok("STACK", len * es, "decompiler_local_var", (int) stackOff, 0);
+                        return BufferInfo.ok("STACK", len * es, len * es, len * es,
+                                "decompiler_local_var", (int) stackOff, 0);
                     }
                     if (sizeBytes <= 0) {
                         return BufferInfo.no("buf_size_unknown");
                     }
-                    return BufferInfo.ok("STACK", sizeBytes, "stack_var_length", (int) stackOff, 0);
+                    return BufferInfo.ok("STACK", sizeBytes, sizeBytes, sizeBytes,
+                            "stack_var_length", (int) stackOff, 0);
                 }
             }
         } catch (Exception ignored) {
             return BufferInfo.no("buf_size_unknown");
         }
-        // Conservative fallback: estimate stack object size as the distance to the saved frame pointer.
-        // For classic frames, locals live at negative offsets from RBP.
-        if (allowEstimate && stackOff < 0) {
-            int est = (int) Math.min(Integer.MAX_VALUE, Math.abs(stackOff));
-            if (est > 0) {
-                return BufferInfo.ok("STACK", est, "stack_frame_estimate", (int) stackOff, 0);
-            }
-        }
         return BufferInfo.no("buf_size_unknown");
-    }
-
-    private static HighLocal resolveHighLocalAtStackOffset(HighFunction hf, long stackOff) {
-        if (hf == null) {
-            return null;
-        }
-        try {
-            LocalSymbolMap map = hf.getLocalSymbolMap();
-            if (map == null) {
-                return null;
-            }
-            HighLocal bestExactBase = null;
-            java.util.Iterator<HighSymbol> it = map.getSymbols();
-            while (it != null && it.hasNext()) {
-                HighSymbol sym = it.next();
-                if (sym == null) {
-                    continue;
-                }
-                DataType dt = sym.getDataType();
-                int len = dt != null ? dt.getLength() : -1;
-                if (len <= 0) {
-                    continue;
-                }
-                if (sym.getHighVariable() == null || sym.getHighVariable().getRepresentative() == null) {
-                    continue;
-                }
-                Address a = sym.getHighVariable().getRepresentative().getAddress();
-                if (a == null || a.getAddressSpace() == null || !a.getAddressSpace().isStackSpace()) {
-                    continue;
-                }
-                long baseOff = a.getOffset();
-                if (baseOff != stackOff) {
-                    continue;
-                }
-                // If multiple locals share the exact base, prefer the smallest object.
-                // This avoids accidentally selecting frame-level or enclosing pseudo-symbols.
-                if (bestExactBase == null || len < bestExactBase.sizeBytes) {
-                    bestExactBase = new HighLocal(sym.getName(), baseOff, len);
-                }
-            }
-            return bestExactBase;
-        } catch (Exception ignored) {
-            return null;
-        }
-    }
-
-    private static final class HighLocal {
-        final String name;
-        final long stackOff;
-        final int sizeBytes;
-
-        HighLocal(String name, long stackOff, int sizeBytes) {
-            this.name = name;
-            this.stackOff = stackOff;
-            this.sizeBytes = sizeBytes;
-        }
     }
 
     private static StackPtrExpr parseStackPointerExpr(Program program, Function function, Varnode vn) {
@@ -1298,10 +2053,8 @@ public final class StackOverflowAutoPatcher {
                             return null;
                         }
                         if (DebugFlags.PATCH_DEBUG) {
-                            Integer len = stackVarLengthAt(function, (int) stackOff);
                             System.err.println("[stack-fastpath] op=PTRSUB baseReg=" + rn +
                                     " stackOff=" + formatSignedHex(stackOff) +
-                                    " size=" + (len != null ? "0x" + Integer.toHexString(len) : "?") +
                                     " proof=ptrsub_stackbase");
                         }
                         return new StackPtrExpr(stackOff, "ptrsub_stackbase", allowEstimate);
@@ -1321,10 +2074,8 @@ public final class StackOverflowAutoPatcher {
                         if (canResolveExactStackVar(function, stackOff)) {
                             // Prefer direct offset first; if that doesn't resolve, try negated.
                             if (DebugFlags.PATCH_DEBUG) {
-                                Integer len = stackVarLengthAt(function, (int) stackOff);
                                 System.err.println("[stack-fastpath] op=INT_ADD baseReg=RSP" +
                                         " stackOff=" + formatSignedHex(stackOff) +
-                                        " size=" + (len != null ? "0x" + Integer.toHexString(len) : "?") +
                                         " proof=intadd_stackbase");
                             }
                             return new StackPtrExpr(stackOff, "intadd_stackbase", false);
@@ -1335,10 +2086,8 @@ public final class StackOverflowAutoPatcher {
                         long signedOff = signExtendConst(off);
                         long stackOff = chooseStackOffSign(function, signedOff);
                         if (DebugFlags.PATCH_DEBUG) {
-                            Integer len = stackVarLengthAt(function, (int) stackOff);
                             System.err.println("[stack-fastpath] op=INT_ADD baseReg=RBP" +
                                     " stackOff=" + formatSignedHex(stackOff) +
-                                    " size=" + (len != null ? "0x" + Integer.toHexString(len) : "?") +
                                     " proof=intadd_stackbase");
                         }
                         return new StackPtrExpr(stackOff, "intadd_stackbase", true);
@@ -1379,6 +2128,7 @@ public final class StackOverflowAutoPatcher {
         return false;
     }
 
+    @SuppressWarnings("unused")
     private static Integer stackVarLengthAt(Function function, int stackOff) {
         if (function == null) {
             return null;
@@ -1524,7 +2274,7 @@ public final class StackOverflowAutoPatcher {
             if (dt instanceof Array) {
                 int size = dt.getLength();
                 if (size > 0) {
-                    return BufferInfo.ok("GLOBAL", size, "data_type", 0, a.getOffset());
+                    return BufferInfo.ok("GLOBAL", size, size, size, "data_type", 0, a.getOffset());
                 }
             }
         }
@@ -1532,7 +2282,8 @@ public final class StackOverflowAutoPatcher {
         // Optional: infer an upper bound using the next primary symbol address.
         Integer upper = inferGlobalUpperBoundFromNextSymbol(program, a);
         if (upper != null && upper > 0) {
-            return BufferInfo.partial("GLOBAL", upper, "symbol_gap_upper_bound", "buf_size_upper_bound_only", 0, a.getOffset());
+            return BufferInfo.partial("GLOBAL", upper, upper, upper,
+                    "symbol_gap_upper_bound", "buf_size_upper_bound_only", 0, a.getOffset());
         }
         return BufferInfo.no("buf_size_unknown");
     }
@@ -1593,8 +2344,8 @@ public final class StackOverflowAutoPatcher {
         // Stack overflows depend on the size of the underlying stack object (scalar/struct/array),
         // not on whether it has an explicit array type in the database.
         if ("STACK".equals(buf.location)) {
-            // STACK reads: accept proven symbol sizes, or a clearly-marked heuristic size for TRY patches.
-            return buf.size > 0 && ("high_local_symbol".equals(buf.sizeProof) || "heuristic_stack_scan".equals(buf.sizeProof));
+            // STACK reads: accept only sizes derived from stack locals, not heuristics.
+            return buf.size > 0 && buf.sizeProof != null;
         }
         // Keep v1 conservatism for globals: only proven arrays are treated as buffers.
         return isTrueArray(buf);
@@ -1609,6 +2360,124 @@ public final class StackOverflowAutoPatcher {
         } catch (Exception ignored) {
             return -1;
         }
+    }
+
+    private static Integer refineScanfStringStackBufferSize(Program program,
+                                                           Function function,
+                                                           HighFunction highFunction,
+                                                           int stackOff) {
+        if (program == null || function == null || highFunction == null) {
+            return null;
+        }
+        StackLayout layout = StackLayout.fromHighFunction(program, function, highFunction);
+        if (layout == null || layout.isEmpty()) {
+            return null;
+        }
+        Integer bestLead = null;
+        int bestLeadContainerSize = -1;
+        for (StackObject obj : layout.getObjects()) {
+            if (obj == null || obj.inferred || obj.sizeBytes <= 0) {
+                continue;
+            }
+            if (obj.stackOffset != stackOff) {
+                continue;
+            }
+            Integer lead = tryExtractLeadingByteArraySize(obj.dataType);
+            if (DebugFlags.PATCH_DEBUG) {
+                String dtName;
+                try {
+                    dtName = obj.dataType != null ? obj.dataType.getName() : "<null>";
+                } catch (Exception ignored) {
+                    dtName = "<error>";
+                }
+                String dtCls = obj.dataType != null ? obj.dataType.getClass().getSimpleName() : "null";
+                int dtLen = dataTypeSize(obj.dataType);
+                System.err.println("[scanf-refine] candidate off=" + formatSignedHex(obj.stackOffset) +
+                        " size=0x" + Integer.toHexString(obj.sizeBytes) +
+                        " storage=" + (obj.storage != null ? obj.storage : "null") +
+                        " dt=" + dtCls + ":" + dtName + " len=" + dtLen +
+                        " leadByteArray=" + (lead != null ? ("0x" + Integer.toHexString(lead)) : "<none>"));
+            }
+            if (lead == null || lead < 2) {
+                continue;
+            }
+            if (lead > obj.sizeBytes) {
+                continue;
+            }
+            // Prefer the largest leading byte-array size we can prove at this exact base.
+            if (bestLead == null || lead > bestLead || (lead.equals(bestLead) && obj.sizeBytes > bestLeadContainerSize)) {
+                bestLead = lead;
+                bestLeadContainerSize = obj.sizeBytes;
+            }
+        }
+        return bestLead;
+    }
+
+    private static Integer tryExtractLeadingByteArraySize(DataType dt) {
+        DataType base = unwrapTypeDef(dt);
+        if (base == null) {
+            return null;
+        }
+        if (base instanceof Array) {
+            Array a = (Array) base;
+            int es = a.getElementLength();
+            int n = a.getNumElements();
+            if (es == 1 && n > 0) {
+                return n;
+            }
+            return null;
+        }
+        if (base instanceof Composite) {
+            Composite c = (Composite) base;
+            Integer best = null;
+            int ncomp;
+            try {
+                ncomp = c.getNumComponents();
+            } catch (Exception ignored) {
+                ncomp = 0;
+            }
+            for (int i = 0; i < ncomp; i++) {
+                DataTypeComponent comp;
+                try {
+                    comp = c.getComponent(i);
+                } catch (Exception ignored) {
+                    continue;
+                }
+                if (comp == null || comp.getOffset() != 0) {
+                    continue;
+                }
+                DataType cd = unwrapTypeDef(comp.getDataType());
+                if (cd instanceof Array) {
+                    Array a = (Array) cd;
+                    int es = a.getElementLength();
+                    int n = a.getNumElements();
+                    if (es == 1 && n > 0) {
+                        if (best == null || n > best) {
+                            best = n;
+                        }
+                    }
+                }
+            }
+            return best;
+        }
+        return null;
+    }
+
+    private static DataType unwrapTypeDef(DataType dt) {
+        DataType cur = dt;
+        int depth = 0;
+        while (cur instanceof TypeDef && depth++ < 8) {
+            try {
+                DataType next = ((TypeDef) cur).getDataType();
+                if (next == null || next == cur) {
+                    break;
+                }
+                cur = next;
+            } catch (Exception ignored) {
+                break;
+            }
+        }
+        return cur;
     }
 
     private static boolean isMallocLikeValue(Program program, Varnode vn) {
@@ -1687,6 +2556,7 @@ public final class StackOverflowAutoPatcher {
 
     private static final class ScanfFormatCheck {
         final boolean ok;
+        @SuppressWarnings("unused")
         final String reason;
 
         private ScanfFormatCheck(boolean ok, String reason) {
@@ -1708,30 +2578,55 @@ public final class StackOverflowAutoPatcher {
         final String reason;
         final String location;
         final int size;
+        final int objectSize;
+        final int remaining;
         final String sizeProof;
         final int stackDisp;
         final long globalElfVaddr;
 
-        private BufferInfo(boolean ok, String reason, String location, int size, String sizeProof, int stackDisp, long globalElfVaddr) {
+        private BufferInfo(boolean ok,
+                           String reason,
+                           String location,
+                           int size,
+                           int objectSize,
+                           int remaining,
+                           String sizeProof,
+                           int stackDisp,
+                           long globalElfVaddr) {
             this.ok = ok;
             this.reason = reason;
             this.location = location;
             this.size = size;
+            this.objectSize = objectSize;
+            this.remaining = remaining;
             this.sizeProof = sizeProof;
             this.stackDisp = stackDisp;
             this.globalElfVaddr = globalElfVaddr;
         }
 
-        static BufferInfo ok(String location, int size, String sizeProof, int stackDisp, long globalElfVaddr) {
-            return new BufferInfo(true, null, location, size, sizeProof, stackDisp, globalElfVaddr);
+        static BufferInfo ok(String location,
+                             int size,
+                             int objectSize,
+                             int remaining,
+                             String sizeProof,
+                             int stackDisp,
+                             long globalElfVaddr) {
+            return new BufferInfo(true, null, location, size, objectSize, remaining, sizeProof, stackDisp, globalElfVaddr);
         }
 
-        static BufferInfo partial(String location, int size, String sizeProof, String reason, int stackDisp, long globalElfVaddr) {
-            return new BufferInfo(false, reason, location, size, sizeProof, stackDisp, globalElfVaddr);
+        static BufferInfo partial(String location,
+                                  int size,
+                                  int objectSize,
+                                  int remaining,
+                                  String sizeProof,
+                                  String reason,
+                                  int stackDisp,
+                                  long globalElfVaddr) {
+            return new BufferInfo(false, reason, location, size, objectSize, remaining, sizeProof, stackDisp, globalElfVaddr);
         }
 
         static BufferInfo no(String reason) {
-            return new BufferInfo(false, reason, null, 0, null, 0, 0);
+            return new BufferInfo(false, reason, null, 0, 0, 0, null, 0, 0);
         }
     }
 
@@ -1952,14 +2847,9 @@ public final class StackOverflowAutoPatcher {
         }
     }
 
-    private static final class X64Shellcode {
+    public static final class X64Shellcode {
         static int sizeSyscallRead(boolean bufInRdi) {
             return buildSyscallRead(0, 0, 0, bufInRdi).length;
-        }
-
-        static int callSiteOffsetSyscallRead(boolean bufInRdi) {
-            // no call; keep for interface symmetry
-            return 0;
         }
 
         static int jmpSiteOffsetSyscallRead(boolean bufInRdi) {
@@ -2056,6 +2946,250 @@ public final class StackOverflowAutoPatcher {
 
         static int jmpSiteOffsetScanfWidthLimit(int widthChars) {
             return indexOfOpcode(buildScanfWidthLimit(0, 0, 0, widthChars), (byte) 0xE9);
+        }
+
+        public static int sizeMemcpyClampLen() {
+            return buildMemcpyClampLen(0, 0, 0, 0).length;
+        }
+
+        static int callSiteOffsetMemcpyClampLen() {
+            return indexOfOpcode(buildMemcpyClampLen(0, 0, 0, 0), (byte) 0xE8);
+        }
+
+        static int jmpSiteOffsetMemcpyClampLen() {
+            return indexOfOpcode(buildMemcpyClampLen(0, 0, 0, 0), (byte) 0xE9);
+        }
+
+        static int sizeStrcpyClampRepMovsb() {
+            return buildStrcpyClampRepMovsb(0, 0, 0, 0).length;
+        }
+
+        static int jmpSiteOffsetStrcpyClampRepMovsb() {
+            return indexOfOpcode(buildStrcpyClampRepMovsb(0, 0, 0, 0), (byte) 0xE9);
+        }
+
+        static byte[] buildStrcpyClampRepMovsb(long shellVaddr,
+                               long strcpyTargetVaddr,
+                               long resumeVaddr,
+                               int dstSize) {
+            if (dstSize < 0) {
+                throw new IllegalArgumentException("unsupported dst size");
+            }
+
+            // Template uses dstSize==0 for sizing/offset discovery.
+            ByteArray out = new ByteArray(160);
+
+            // Save caller-saved regs we touch. Keep alignment (6 pushes => rsp%16 unchanged).
+            out.put((byte) 0x50); // push rax
+            out.put((byte) 0x51); // push rcx
+            out.put((byte) 0x52); // push rdx
+            out.put((byte) 0x56); // push rsi
+            out.put((byte) 0x57); // push rdi
+            out.put((byte) 0x41);
+            out.put((byte) 0x50); // push r8
+
+            // r8 = original dst (saved)
+            out.put((byte) 0x49);
+            out.put((byte) 0x89);
+            out.put((byte) 0xF8); // mov r8, rdi
+
+            // if (dstSize==0) { rax=orig dst; restore; jmp resume }
+            if (dstSize == 0) {
+                // No runtime execution expected with dstSize==0 (planner will reject), but keep semantics correct.
+            }
+            // mov eax, dstSize
+            out.put((byte) 0xB8);
+            out.putIntLE(dstSize);
+            // test eax,eax
+            out.put((byte) 0x85);
+            out.put((byte) 0xC0);
+            // je early
+            out.put((byte) 0x0F);
+            out.put((byte) 0x84);
+            int jeDispOff = out.size();
+            out.putIntLE(0);
+
+            // cld (DF=0) before any REP string ops.
+            out.put((byte) 0xFC);
+
+            // Compute strlen(src) using repne scasb:
+            //   rcx = -1; al=0; rdi = src; repne scasb; rdx = (~rcx)-1
+            out.put((byte) 0x48);
+            out.put((byte) 0xC7);
+            out.put((byte) 0xC1);
+            out.putIntLE(0xFFFF_FFFF); // mov rcx, -1 (sign-extended)
+            out.put((byte) 0x30);
+            out.put((byte) 0xC0); // xor al, al
+            out.put((byte) 0x48);
+            out.put((byte) 0x89);
+            out.put((byte) 0xF7); // mov rdi, rsi
+            out.put((byte) 0xF2);
+            out.put((byte) 0xAE); // repne scasb
+            out.put((byte) 0x48);
+            out.put((byte) 0xF7);
+            out.put((byte) 0xD1); // not rcx
+            out.put((byte) 0x48);
+            out.put((byte) 0xFF);
+            out.put((byte) 0xC9); // dec rcx
+            out.put((byte) 0x48);
+            out.put((byte) 0x89);
+            out.put((byte) 0xCA); // mov rdx, rcx   (rdx = src_len)
+
+            // clampLen = min(src_len, dstSize-1)
+            int maxCopy = Math.max(0, dstSize - 1);
+            // mov eax, maxCopy
+            out.put((byte) 0xB8);
+            out.putIntLE(maxCopy);
+            // cmp rdx, rax
+            out.put((byte) 0x48);
+            out.put((byte) 0x39);
+            out.put((byte) 0xC2);
+            // cmova rdx, rax
+            out.put((byte) 0x48);
+            out.put((byte) 0x0F);
+            out.put((byte) 0x47);
+            out.put((byte) 0xD0);
+
+            // Inline bounded copy: rep movsb from src->dst for rdx bytes, then write NUL.
+            // restore dst/src regs for copy: rdi=orig dst, rsi=src
+            out.put((byte) 0x4C);
+            out.put((byte) 0x89);
+            out.put((byte) 0xC7); // mov rdi, r8
+            // rsi already holds src
+
+            // mov rcx, rdx
+            out.put((byte) 0x48);
+            out.put((byte) 0x89);
+            out.put((byte) 0xD1);
+            // rep movsb
+            out.put((byte) 0xF3);
+            out.put((byte) 0xA4);
+            // mov byte ptr [rdi], 0
+            out.put((byte) 0xC6);
+            out.put((byte) 0x07);
+            out.put((byte) 0x00);
+
+            // rax = original dst
+            out.put((byte) 0x4C);
+            out.put((byte) 0x89);
+            out.put((byte) 0xC0); // mov rax, r8
+
+            // restore regs
+            out.put((byte) 0x41);
+            out.put((byte) 0x58); // pop r8
+            out.put((byte) 0x5F); // pop rdi
+            out.put((byte) 0x5E); // pop rsi
+            out.put((byte) 0x5A); // pop rdx
+            out.put((byte) 0x59); // pop rcx
+            out.put((byte) 0x48);
+            out.put((byte) 0x83);
+            out.put((byte) 0xC4);
+            out.put((byte) 0x08); // drop saved rax (keep our rax)
+
+            int jmpOff = out.size();
+            out.put((byte) 0xE9);
+            out.putIntLE(0);
+
+            // early-return label target: set rax=orig dst, restore, jmp resume
+            int earlyOff = out.size();
+            // mov rax, r8
+            out.put((byte) 0x4C);
+            out.put((byte) 0x89);
+            out.put((byte) 0xC0);
+            // restore regs
+            out.put((byte) 0x41);
+            out.put((byte) 0x58);
+            out.put((byte) 0x5F);
+            out.put((byte) 0x5E);
+            out.put((byte) 0x5A);
+            out.put((byte) 0x59);
+            out.put((byte) 0x48);
+            out.put((byte) 0x83);
+            out.put((byte) 0xC4);
+            out.put((byte) 0x08);
+            int jmpOff2 = out.size();
+            out.put((byte) 0xE9);
+            out.putIntLE(0);
+
+            // Patch early JE disp32
+            int jeFrom = jeDispOff;
+            int jeNext = jeFrom + 4;
+            int rel = earlyOff - jeNext;
+            out.patchIntLE(jeFrom, rel);
+
+            // NOTE: strcpyTargetVaddr is intentionally unused: this trampoline fully replaces strcpy.
+            // Keep the parameter for compatibility with existing preview/planning plumbing.
+            if (shellVaddr != 0 && resumeVaddr != 0) {
+                patchRel32(out, jmpOff + 1, shellVaddr + jmpOff, 5, resumeVaddr);
+                patchRel32(out, jmpOff2 + 1, shellVaddr + jmpOff2, 5, resumeVaddr);
+            }
+
+            // Construction-time safety: enforce cld is present.
+            byte[] bytes = out.toByteArray();
+            boolean hasCld = false;
+            for (byte b : bytes) {
+                if ((b & 0xFF) == 0xFC) {
+                    hasCld = true;
+                    break;
+                }
+            }
+            if (!hasCld) {
+                throw new IllegalStateException("internal: strcpy stub missing CLD (0xFC)");
+            }
+            return bytes;
+        }
+
+        public static byte[] buildMemcpyClampLen(long shellVaddr,
+                                          long memcpyTargetVaddr,
+                                          long resumeVaddr,
+                                          int clampSize) {
+            // clampSize==0 is used only for template sizing/offset discovery.
+            // Runtime patches always supply a positive buffer size.
+            if (clampSize < 0) {
+                throw new IllegalArgumentException("unsupported clamp size");
+            }
+
+            ByteArray out = new ByteArray(64);
+
+            // Preserve caller-saved regs we touch. Keep alignment (2 pushes => rsp%16 unchanged).
+            out.put((byte) 0x50); // push rax
+            out.put((byte) 0x51); // push rcx
+
+            // mov eax, clampSize
+            out.put((byte) 0xB8);
+            out.putIntLE(clampSize);
+
+            // cmp rdx, rax
+            out.put((byte) 0x48);
+            out.put((byte) 0x39);
+            out.put((byte) 0xC2);
+
+            // cmova rdx, rax  (if rdx > rax, rdx = rax)  => rdx = min(rdx, rax)
+            out.put((byte) 0x48);
+            out.put((byte) 0x0F);
+            out.put((byte) 0x47);
+            out.put((byte) 0xD0);
+
+            // call memcpy_target (rel32)
+            int callOff = out.size();
+            out.put((byte) 0xE8);
+            out.putIntLE(0);
+
+            // restore regs
+            out.put((byte) 0x59); // pop rcx
+            out.put((byte) 0x58); // pop rax
+
+            int jmpOff = out.size();
+            out.put((byte) 0xE9);
+            out.putIntLE(0);
+
+            if (shellVaddr != 0 && memcpyTargetVaddr != 0) {
+                patchRel32(out, callOff + 1, shellVaddr + callOff, 5, memcpyTargetVaddr);
+            }
+            if (shellVaddr != 0 && resumeVaddr != 0) {
+                patchRel32(out, jmpOff + 1, shellVaddr + jmpOff, 5, resumeVaddr);
+            }
+            return out.toByteArray();
         }
 
         static byte[] buildScanfWidthLimit(long shellVaddr,

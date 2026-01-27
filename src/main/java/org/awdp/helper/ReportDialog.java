@@ -5,11 +5,14 @@ import java.awt.Color;
 import java.awt.Dimension;
 import java.awt.Font;
 import java.io.File;
+import java.util.ArrayList;
+import java.util.Locale;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 import javax.swing.BorderFactory;
 import javax.swing.BoxLayout;
+import javax.swing.JComponent;
 import javax.swing.JDialog;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
@@ -18,11 +21,12 @@ import javax.swing.JScrollPane;
 import javax.swing.JTextArea;
 import javax.swing.SwingConstants;
 import javax.swing.JButton;
+import javax.swing.JCheckBox;
+import javax.swing.JTabbedPane;
+import javax.swing.JOptionPane;
 import javax.swing.border.EmptyBorder;
 import java.awt.Toolkit;
 import java.awt.datatransfer.StringSelection;
-import java.awt.BorderLayout;
-import java.awt.Color;
 import java.awt.RenderingHints;
 import java.awt.Graphics;
 import java.awt.Graphics2D;
@@ -33,11 +37,45 @@ import javax.swing.JTextField;
  */
 public class ReportDialog extends JDialog {
 
+    static {
+        try {
+            var cs = ReportDialog.class.getProtectionDomain() != null
+                    ? ReportDialog.class.getProtectionDomain().getCodeSource()
+                    : null;
+            System.err.println("[ui-guard] ReportDialog loaded from: " + (cs != null ? cs.getLocation() : "<unknown>"));
+
+            String cp = System.getProperty("java.class.path", "");
+            if (cp.isBlank()) {
+                System.err.println("[ui-guard] classpath: <empty>");
+            } else {
+                String[] parts = cp.split(java.util.regex.Pattern.quote(java.io.File.pathSeparator));
+                int n = Math.min(3, parts.length);
+                System.err.println("[ui-guard] classpath(first " + n + "): ");
+                for (int i = 0; i < n; i++) {
+                    System.err.println("[ui-guard]   [" + i + "] " + parts[i]);
+                }
+                if (parts.length > n) {
+                    System.err.println("[ui-guard] classpath(total): " + parts.length);
+                }
+            }
+        } catch (Throwable t) {
+            System.err.println("[ui-guard] failed: " + t);
+        }
+    }
+
     private final File binary;
+    private final boolean enableExplainUI;
+    private final Map<ResultModel.Finding, JCheckBox> patchSelections = new java.util.LinkedHashMap<>();
+    private JButton patchSelectedButton;
 
     public ReportDialog(JFrame owner, File binary, AnalysisRunner.Result result) {
-        super(owner, "Analysis Report", true);
+        this(owner, binary, result, false);
+    }
+
+    public ReportDialog(JFrame owner, File binary, AnalysisRunner.Result result, boolean enableExplainUI) {
+        super(owner, "Analysis Report" + (Boolean.getBoolean("awdp.dev") ? " (DEV)" : ""), true);
         this.binary = binary;
+        this.enableExplainUI = enableExplainUI;
         setLayout(new BorderLayout(10, 10));
         setPreferredSize(new Dimension(760, 560));
 
@@ -45,14 +83,13 @@ public class ReportDialog extends JDialog {
         root.setBorder(new EmptyBorder(10, 10, 10, 10));
         root.setBackground(new Color(245, 247, 252));
 
-        ResultModel model = result.getModel();
         JTextField heading = buildSelectableField("ELF: " + binary.getAbsolutePath());
         heading.setFont(heading.getFont().deriveFont(Font.BOLD, 14f));
         heading.setBorder(new EmptyBorder(4, 4, 4, 4));
         heading.setOpaque(false);
         root.add(heading, BorderLayout.NORTH);
 
-        JPanel summaryPanel = buildSummary(model);
+        JPanel summaryPanel = buildSummary(result);
         root.add(summaryPanel, BorderLayout.CENTER);
 
         JPanel rawPanel = buildRawJson(result.getJson());
@@ -63,190 +100,842 @@ public class ReportDialog extends JDialog {
         setLocationRelativeTo(owner);
     }
 
-    private JPanel buildSummary(ResultModel model) {
+    private JPanel buildSummary(AnalysisRunner.Result result) {
+        ResultModel model = result != null ? result.getModel() : null;
         JPanel panel = new JPanel(new BorderLayout(6, 6));
         panel.setOpaque(false);
 
-        List<ResultModel.Finding> findings = model.getFindings();
-        Map<String, Long> riskCounts = findings.stream()
-                .collect(Collectors.groupingBy(f -> f.risk, Collectors.counting()));
-        int total = findings.size();
-        long high = riskCounts.getOrDefault("HIGH", 0L);
-        long medium = riskCounts.getOrDefault("MEDIUM", 0L);
-        long low = riskCounts.getOrDefault("LOW", 0L);
-        long patchable = findings.stream().filter(f -> f.patchPlan != null).count();
-        long readChecks = model.getReadChecks() != null ? model.getReadChecks().size() : 0;
-        long readOverflows = model.getReadChecks() != null
-                ? model.getReadChecks().stream().filter(c -> c != null && "OVERFLOW".equals(c.decision)).count()
-                : 0;
+        List<ResultModel.Finding> findings = model != null ? model.getFindings() : null;
+
+        List<ResultModel.Finding> patchableFindings = new ArrayList<>();
+        List<ResultModel.Finding> unpatchableFindings = new ArrayList<>();
+        for (ResultModel.Finding f : findings) {
+            if (f != null && f.patchPlan != null) {
+                patchableFindings.add(f);
+            } else {
+                unpatchableFindings.add(f);
+            }
+        }
+        long unpatchable = unpatchableFindings.size();
+        long safeAutoPatches = patchableFindings.stream().filter(this::isSafeAutoPatch).count();
+        long reviewRequired = patchableFindings.stream().filter(f -> !isSafeAutoPatch(f)).count();
 
         JPanel header = new JPanel(new BorderLayout(6, 6));
         header.setOpaque(false);
-        JPanel headerText = new JPanel();
-        headerText.setOpaque(false);
-        headerText.setLayout(new BoxLayout(headerText, BoxLayout.Y_AXIS));
-
-        JTextField summary = buildSelectableField(
-                "Findings: " + total +
-                        "  |  Patchable vulns: " + patchable +
-                        "  |  High: " + high + "  |  Medium: " + medium + "  |  Low: " + low);
-        summary.setFont(summary.getFont().deriveFont(Font.BOLD, 13f));
-        summary.setBorder(BorderFactory.createEmptyBorder(4, 6, 2, 6));
-        summary.setOpaque(false);
-        headerText.add(summary);
-
-        if (patchable > 0) {
-            Map<String, Long> modes = PatchPresentation.modeBreakdown(model);
-            String modeLine = modes.entrySet().stream()
-                    .map(e -> e.getKey() + "=" + e.getValue())
-                    .collect(Collectors.joining("  "));
-            JTextField modeSummary = buildSelectableField("Patch modes: " + modeLine);
-            modeSummary.setBorder(BorderFactory.createEmptyBorder(0, 6, 4, 6));
-            modeSummary.setOpaque(false);
-            headerText.add(modeSummary);
-        }
-
-        Map<String, Long> matchModes = PatchPresentation.formatStringMatchModeBreakdown(model);
-        if (!matchModes.isEmpty()) {
-            String modeLine = matchModes.entrySet().stream()
-                    .map(e -> e.getKey() + "=" + e.getValue())
-                    .collect(Collectors.joining("  "));
-            JTextField matchSummary = buildSelectableField("Format-string match modes: " + modeLine);
-            matchSummary.setBorder(BorderFactory.createEmptyBorder(0, 6, 4, 6));
-            matchSummary.setOpaque(false);
-            headerText.add(matchSummary);
-        }
-
-        if (readChecks > 0) {
-            JTextField readSummary = buildSelectableField("Read checks: " + readChecks + "  |  Overflows: " + readOverflows);
-            readSummary.setBorder(BorderFactory.createEmptyBorder(0, 6, 4, 6));
-            readSummary.setOpaque(false);
-            headerText.add(readSummary);
-        }
-
-        header.add(headerText, BorderLayout.WEST);
+        header.add(buildPatchPlanSummaryPanel(model, findings, safeAutoPatches, reviewRequired, unpatchable), BorderLayout.CENTER);
         JButton copyFindings = new JButton("Copy findings");
-        copyFindings.addActionListener(e -> copyToClipboard(formatFindings(findings)));
+        copyFindings.addActionListener(e -> copyToClipboard(formatReport(model)));
         header.add(copyFindings, BorderLayout.EAST);
         panel.add(header, BorderLayout.NORTH);
 
-        JPanel listPanel = new JPanel();
-        listPanel.setOpaque(false);
-        listPanel.setLayout(new BoxLayout(listPanel, BoxLayout.Y_AXIS));
-        if (findings.isEmpty()) {
-            JTextField none = buildSelectableField("No dangling pointer / UAF findings were detected.");
-            none.setBorder(new EmptyBorder(8, 8, 8, 8));
-            none.setOpaque(false);
-            listPanel.add(none);
-        } else {
-            for (ResultModel.Finding f : findings) {
-                listPanel.add(buildFindingCard(f));
+        List<ResultModel.RiskWarning> warnings = model != null ? model.getRiskWarnings() : null;
+        JTabbedPane tabs = buildFindingsTabs(findings, patchableFindings, unpatchableFindings, warnings);
+
+        // Analysis-only heap risks (findings) tab: show only when present.
+        AnalysisContext ctx = result != null ? result.getContext() : null;
+
+        // Analysis-only heap facts tab: show only when present.
+        if (ctx != null) {
+            List<HeapFactsPanel.HeapFact> heapFacts = HeapFactsPanel.buildFacts(ctx);
+            if (heapFacts != null && !heapFacts.isEmpty()) {
+                tabs.addTab("heap_facts (" + heapFacts.size() + ")", new HeapFactsPanel(heapFacts));
             }
         }
 
-        JScrollPane scroll = new JScrollPane(listPanel);
+        List<Finding> heapRisks = ctx != null ? ctx.getHeapFindings() : null;
+        if (heapRisks != null && !heapRisks.isEmpty()) {
+            tabs.addTab("heap_findings (" + heapRisks.size() + ")", new HeapRisksPanel(heapRisks, ctx));
+        }
+        panel.add(tabs, BorderLayout.CENTER);
+        return panel;
+    }
+
+    private JTabbedPane buildFindingsTabs(List<ResultModel.Finding> all,
+                                         List<ResultModel.Finding> patchable,
+                                         List<ResultModel.Finding> unpatchable,
+                                         List<ResultModel.RiskWarning> warnings) {
+        int warningsCount = warnings != null ? warnings.size() : 0;
+        long highRiskFindings = all != null ? all.stream().filter(this::isHighRisk).count() : 0;
+        int allCount = (all != null ? all.size() : 0) + warningsCount;
+        int patchableCount = patchable != null ? patchable.size() : 0;
+        int unpatchableCount = unpatchable != null ? unpatchable.size() : 0;
+        int highRiskCount = (int) highRiskFindings + warningsCount;
+
+        JTabbedPane tabs = new JTabbedPane();
+        tabs.setOpaque(false);
+
+        tabs.addTab("All Findings (" + allCount + ")", buildTabAll(all, warnings));
+        tabs.addTab("Patchable (" + patchableCount + ")", buildTabPatchable(patchable));
+        tabs.addTab("High Risk (" + highRiskCount + ")", buildTabHighRisk(all, warnings));
+        tabs.addTab("Unpatchable (" + unpatchableCount + ")", buildTabUnpatchable(unpatchable));
+        return tabs;
+    }
+
+    private JPanel buildTabAll(List<ResultModel.Finding> all, List<ResultModel.RiskWarning> warnings) {
+        JPanel list = new JPanel();
+        list.setOpaque(false);
+        list.setLayout(new BoxLayout(list, BoxLayout.Y_AXIS));
+
+        if (warnings != null && !warnings.isEmpty()) {
+            list.add(buildMutedLine("Security risk warnings are listed first."));
+            for (ResultModel.RiskWarning w : warnings) {
+                list.add(buildRiskWarningCard(w));
+            }
+        }
+
+        if (all == null || all.isEmpty()) {
+            list.add(buildMutedLine("No findings."));
+        } else {
+            for (ResultModel.Finding f : all) {
+                if (f == null) {
+                    continue;
+                }
+                if (f.patchPlan != null) {
+                    list.add(buildPatchDecisionCard(f, false));
+                } else {
+                    list.add(buildUnpatchableDecisionCard(f, isHighRisk(f)));
+                }
+            }
+        }
+        return wrapInScroll(list);
+    }
+
+    private JPanel buildTabPatchable(List<ResultModel.Finding> patchable) {
+        // Reset selections to avoid stale components across rebuilds.
+        patchSelections.clear();
+
+        JPanel list = new JPanel();
+        list.setOpaque(false);
+        list.setLayout(new BoxLayout(list, BoxLayout.Y_AXIS));
+
+        if (patchable == null || patchable.isEmpty()) {
+            list.add(buildMutedLine("No patchable findings."));
+        } else {
+            list.add(buildMutedLine("Tip: open “Show details” to review addresses/storage/patch summary before applying."));
+            for (ResultModel.Finding f : patchable) {
+                list.add(buildPatchDecisionCard(f, true));
+            }
+        }
+
+        JPanel tab = new JPanel(new BorderLayout());
+        tab.setOpaque(false);
+        tab.add(wrapInScroll(list), BorderLayout.CENTER);
+
+        patchSelectedButton = new JButton("Patch Selected");
+        patchSelectedButton.setEnabled(false);
+        patchSelectedButton.addActionListener(e -> runBatchPatchAsync(collectSelectedFindings()));
+        JPanel batchPanel = new JPanel(new BorderLayout());
+        batchPanel.setOpaque(false);
+        batchPanel.setBorder(new EmptyBorder(8, 0, 0, 0));
+        batchPanel.add(patchSelectedButton, BorderLayout.EAST);
+        tab.add(batchPanel, BorderLayout.SOUTH);
+        return tab;
+    }
+
+    private JPanel buildTabHighRisk(List<ResultModel.Finding> all, List<ResultModel.RiskWarning> warnings) {
+        JPanel list = new JPanel();
+        list.setOpaque(false);
+        list.setLayout(new BoxLayout(list, BoxLayout.Y_AXIS));
+
+        if (warnings != null && !warnings.isEmpty()) {
+            for (ResultModel.RiskWarning w : warnings) {
+                list.add(buildRiskWarningCard(w));
+            }
+        }
+
+        boolean any = false;
+        if (all != null) {
+            for (ResultModel.Finding f : all) {
+                if (f == null || !isHighRisk(f)) {
+                    continue;
+                }
+                any = true;
+                if (f.patchPlan != null) {
+                    list.add(buildPatchDecisionCard(f, false));
+                } else {
+                    list.add(buildUnpatchableDecisionCard(f, true));
+                }
+            }
+        }
+        if ((warnings == null || warnings.isEmpty()) && !any) {
+            list.add(buildMutedLine("No HIGH risk items."));
+        }
+        return wrapInScroll(list);
+    }
+
+    private JPanel buildTabUnpatchable(List<ResultModel.Finding> unpatchable) {
+        JPanel list = new JPanel();
+        list.setOpaque(false);
+        list.setLayout(new BoxLayout(list, BoxLayout.Y_AXIS));
+
+        if (unpatchable == null || unpatchable.isEmpty()) {
+            list.add(buildMutedLine("No unpatchable findings."));
+        } else {
+            for (ResultModel.Finding f : unpatchable) {
+                if (f == null) {
+                    continue;
+                }
+                list.add(buildUnpatchableDecisionCard(f, isHighRisk(f)));
+            }
+        }
+        return wrapInScroll(list);
+    }
+
+    private JPanel wrapInScroll(JPanel content) {
+        JScrollPane scroll = new JScrollPane(content);
         scroll.getViewport().setOpaque(false);
         scroll.setOpaque(false);
         scroll.setBorder(BorderFactory.createEmptyBorder());
         scroll.setPreferredSize(new Dimension(720, 320));
-        panel.add(scroll, BorderLayout.CENTER);
-        return panel;
+        JPanel p = new JPanel(new BorderLayout());
+        p.setOpaque(false);
+        p.add(scroll, BorderLayout.CENTER);
+        return p;
     }
 
-    private JPanel buildFindingCard(ResultModel.Finding f) {
+    private JPanel buildPatchDecisionCard(ResultModel.Finding f, boolean allowSelect) {
         CardPanel card = new CardPanel(14, new Color(255, 255, 255), new Color(210, 218, 230));
-        card.setLayout(new BorderLayout(6, 6));
+        card.setLayout(new BorderLayout(6, 8));
         card.setBorder(new EmptyBorder(10, 10, 10, 10));
 
-        JTextField header = buildSelectableField(f.type + "  |  Risk: " + f.risk + "  |  Section: " + f.section);
-        header.setFont(header.getFont().deriveFont(Font.BOLD, 12f));
-        header.setOpaque(false);
+        String risk = (f != null && f.risk != null) ? f.risk : "UNKNOWN";
+        String type = f != null ? f.type : "UNKNOWN";
+        String headerTail = "  |  Patchable: YES";
+        DanglingPointerDetails dp = danglingDetailsOrNull(f);
+        if (dp != null) {
+            headerTail = "  |  " + danglingPatchStatusLabel(dp, f.patchPlan != null);
+        }
+        String tipHtml = dp != null ? danglingPatchTooltipHtml(dp, f.patchPlan != null) : null;
+        JComponent header = buildRiskHeader(type, risk, headerTail, tipHtml);
         card.add(header, BorderLayout.NORTH);
 
+        String mode = "UNKNOWN";
+        String confidence = f != null && f.patchConfidence != null ? f.patchConfidence : "unknown";
+        if (f != null && f.patchPlan != null) {
+            mode = (f.patchPlan.kind != null && f.patchPlan.kind != PatchPlan.Kind.FREE_SLOT_CLEAR)
+                    ? (f.patchPlan.kind == PatchPlan.Kind.PRINTF_FORCE_STRING ? "PRINTF_FORCE_S" : f.patchPlan.kind.name())
+                    : (f.patchPlan.mode != null ? f.patchPlan.mode.name() : "UNKNOWN");
+        }
+
+        String effect = (f != null && f.patchPlan != null)
+                ? (f.patchPlan.kind == PatchPlan.Kind.PRINTF_FORCE_STRING
+                        ? ("printf(\"%s\", " + (f.formatExpr != null ? f.formatExpr : "buf") + ")")
+                        : PatchPresentation.patchAction(f.storageLocation, f.patchPlan))
+                : "unknown";
+        String source = (f != null && f.patchPlan != null)
+                ? (f.patchPlan.kind == PatchPlan.Kind.PRINTF_FORCE_STRING
+                        ? ("Format source: " + (f.formatExpr != null ? f.formatExpr : "unknown"))
+                        : PatchPresentation.patchDataSource(f.storageLocation, f.patchPlan))
+                : "";
+
+        // High-level summary (always visible).
+        JTextArea summary = new JTextArea();
+        summary.setEditable(false);
+        summary.setOpaque(false);
+        summary.setLineWrap(true);
+        summary.setWrapStyleWord(true);
+        summary.setFont(summary.getFont().deriveFont(Font.PLAIN, 12f));
+        String fn = f.function != null ? f.function : "unknown";
+        StringBuilder sbSummary = new StringBuilder();
+        sbSummary.append("Function: ").append(fn).append("\n");
+        sbSummary.append("Patch confidence: ").append(confidence).append("\n");
+        sbSummary.append("Patch effect: ").append(effect);
+        if (!isSafeAutoPatch(f)) {
+            sbSummary.append("\n");
+            sbSummary.append("Review-required: ")
+                    .append(f.patchWarning != null && !f.patchWarning.isBlank() ? f.patchWarning : "confidence != safe");
+        }
+        summary.setText(sbSummary.toString());
+        card.add(summary, BorderLayout.CENTER);
+
+        JPanel footer = new JPanel(new BorderLayout(6, 6));
+        footer.setOpaque(false);
+
+        JCheckBox select = null;
+        if (allowSelect) {
+            select = new JCheckBox();
+            select.setOpaque(false);
+            patchSelections.put(f, select);
+            select.addActionListener(e -> updatePatchSelectedState());
+            footer.add(select, BorderLayout.WEST);
+        }
+
+        JPanel actions = new JPanel();
+        actions.setOpaque(false);
+        actions.setLayout(new BoxLayout(actions, BoxLayout.X_AXIS));
+
+        JButton showDetails = new JButton("Show details");
+        JButton whySafe = new JButton("Why this is safe?");
+        JButton tryPatch = new JButton("Try Patch");
+
+        // Preserve existing tooltip content (derived from PatchPlan fields).
+        String tip = f != null && f.patchPlan != null ? PatchPresentation.tooltip(f.patchPlan) : null;
+        if (tip != null) {
+            String patchTipHtml = "<html>" + tip.replace("\n", "<br/>") + "</html>";
+            tryPatch.setToolTipText(patchTipHtml);
+            if (select != null) {
+                select.setToolTipText(patchTipHtml);
+            }
+        }
+
+        // Details panel (collapsed by default): addresses/section/storage/patch mode/source.
+        JPanel detailsPanel = new JPanel(new BorderLayout());
+        detailsPanel.setOpaque(false);
+        JTextArea whyText = new JTextArea();
+        whyText.setEditable(false);
+        whyText.setOpaque(false);
+        whyText.setLineWrap(true);
+        whyText.setWrapStyleWord(true);
+        whyText.setFont(whyText.getFont().deriveFont(Font.PLAIN, 12f));
+        whyText.setText(buildWhySafeText(f));
+        whyText.setVisible(false);
+        JTextArea tech = new JTextArea();
+        tech.setEditable(false);
+        tech.setOpaque(false);
+        tech.setLineWrap(true);
+        tech.setWrapStyleWord(true);
+        tech.setFont(tech.getFont().deriveFont(Font.PLAIN, 12f));
+        tech.setText(buildPatchTechnicalDetails(f, mode, source));
+        tech.setVisible(false);
+
+        JPanel inner = new JPanel();
+        inner.setOpaque(false);
+        inner.setLayout(new BoxLayout(inner, BoxLayout.Y_AXIS));
+        inner.add(tech);
+        inner.add(whyText);
+        detailsPanel.add(inner, BorderLayout.CENTER);
+
+        showDetails.addActionListener(e -> {
+            boolean now = !tech.isVisible();
+            tech.setVisible(now);
+            // Keep rationale hidden unless explicitly toggled.
+            if (!now) {
+                whyText.setVisible(false);
+                whySafe.setText("Why this is safe?");
+            }
+            showDetails.setText(now ? "Hide details" : "Show details");
+            card.revalidate();
+            card.repaint();
+        });
+
+        whySafe.addActionListener(e -> {
+            if (!tech.isVisible()) {
+                // Auto-open details to avoid growing the card unexpectedly.
+                tech.setVisible(true);
+                showDetails.setText("Hide details");
+            }
+            boolean now = !whyText.isVisible();
+            whyText.setVisible(now);
+            whySafe.setText(now ? "Hide rationale" : "Why this is safe?");
+            card.revalidate();
+            card.repaint();
+        });
+
+        tryPatch.addActionListener(e -> runPatchAsync(f.patchPlan, tryPatch));
+        actions.add(showDetails);
+        actions.add(javax.swing.Box.createHorizontalStrut(8));
+        actions.add(whySafe);
+        actions.add(javax.swing.Box.createHorizontalStrut(8));
+        actions.add(tryPatch);
+        footer.add(actions, BorderLayout.EAST);
+
+        JPanel south = new JPanel();
+        south.setOpaque(false);
+        south.setLayout(new BoxLayout(south, BoxLayout.Y_AXIS));
+        south.add(footer);
+        south.add(detailsPanel);
+
+        if (enableExplainUI) {
+            ExplainBundle bundle = ExplainBuilder.explainFinding(f);
+            warnIfExplainMissingForFinding(f, bundle);
+            ExplainPanel explain = new ExplainPanel(bundle);
+            south.add(explain);
+        }
+        card.add(south, BorderLayout.SOUTH);
+
+        return card;
+    }
+
+    private String buildPatchTechnicalDetails(ResultModel.Finding f, String mode, String source) {
+        if (f == null) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("Technical details:\n");
+        sb.append("• Call address: ").append(f.callAddress != null ? f.callAddress : (f.freeAddress != null ? f.freeAddress : "unknown")).append("\n");
+        if (f.section != null) sb.append("• Section: ").append(f.section).append("\n");
+        if (f.targetSymbol != null) sb.append("• Target: ").append(f.targetSymbol).append("\n");
+        if (f.storageLocation != null) sb.append("• Storage: ").append(formatStorage(f.storageLocation)).append("\n");
+        sb.append("• Patch mode: ").append(mode).append("\n");
+        if (source != null && !source.isBlank()) sb.append("• ").append(source).append("\n");
+        String tip = f.patchPlan != null ? PatchPresentation.tooltip(f.patchPlan) : null;
+        if (tip != null && !tip.isBlank()) sb.append("• Binary impact: ").append(tip.replace("\n", " | ")).append("\n");
+        return sb.toString().trim();
+    }
+
+    private JPanel buildUnpatchableDecisionCard(ResultModel.Finding f, boolean danger) {
+        Color fill = danger ? new Color(255, 245, 245) : new Color(255, 255, 255);
+        Color stroke = danger ? new Color(230, 190, 190) : new Color(210, 218, 230);
+        CardPanel card = new CardPanel(14, fill, stroke);
+        card.setLayout(new BorderLayout(6, 8));
+        card.setBorder(new EmptyBorder(10, 10, 10, 10));
+
+        String risk = (f != null && f.risk != null) ? f.risk : "UNKNOWN";
+        String type = f != null ? f.type : "UNKNOWN";
+        DanglingPointerDetails dp = danglingDetailsOrNull(f);
+        String headerTail = "  |  Patchable: NO";
+        if (dp != null) {
+            headerTail = "  |  " + danglingPatchStatusLabel(dp, f != null && f.patchPlan != null);
+        }
+        String tipHtml = dp != null ? danglingPatchTooltipHtml(dp, f != null && f.patchPlan != null) : null;
+        JComponent header = buildRiskHeader(type, risk, headerTail, tipHtml);
+        card.add(header, BorderLayout.NORTH);
+
+        // High-level summary
+        JTextArea summary = new JTextArea();
+        summary.setEditable(false);
+        summary.setOpaque(false);
+        summary.setLineWrap(true);
+        summary.setWrapStyleWord(true);
+        summary.setFont(summary.getFont().deriveFont(Font.PLAIN, 12f));
+        if (dp != null) {
+            String eligibility = (dp.eligibilityLevel != null && !dp.eligibilityLevel.isBlank()) ? dp.eligibilityLevel : "DROP";
+            String action = danglingPatchActionLabel(dp, f != null && f.patchPlan != null);
+            String reason = (dp.eligibilityReason != null && !dp.eligibilityReason.isEmpty())
+                ? dp.eligibilityReason
+                : PatchPresentation.humanRejectReason(f != null ? f.patchRejectReason : null);
+            StringBuilder sb = new StringBuilder();
+            sb.append("Function: ").append(f != null && f.function != null ? f.function : "unknown").append("\n");
+            sb.append("Patch Eligibility: ").append(eligibility).append("\n");
+            sb.append("Patch Action: ").append(action);
+            if (reason != null && !reason.isBlank()) {
+            sb.append("\n");
+            sb.append("Reason: ").append(reason);
+            }
+            summary.setText(sb.toString());
+        } else {
+            String reason = PatchPresentation.humanRejectReason(f != null ? f.patchRejectReason : null);
+            summary.setText("Function: " + (f != null && f.function != null ? f.function : "unknown") + "\n"
+                + "Reason: " + reason);
+        }
+        card.add(summary, BorderLayout.CENTER);
+
+        JButton showDetails = new JButton("Show details");
         JTextArea details = new JTextArea();
         details.setEditable(false);
         details.setOpaque(false);
         details.setLineWrap(true);
         details.setWrapStyleWord(true);
         details.setFont(details.getFont().deriveFont(Font.PLAIN, 12f));
-        if ("FORMAT_STRING".equals(f.type)) {
-            details.setText("Function: " + f.function + "\n"
-                    + "Call address: " + (f.callAddress != null ? f.callAddress : f.freeAddress) + "\n"
-                    + "Target: " + (f.targetSymbol != null ? f.targetSymbol : "unknown") + "\n"
-                    + "Format expr: " + (f.formatExpr != null ? f.formatExpr : "unknown") + "\n"
-                    + "Resolved storage: " + formatStorage(f.storageLocation) + "\n"
-                    + "Definite: " + (f.definite != null ? f.definite : "unknown") + "\n"
-                    + "Format addr: " + (f.formatAddr != null ? f.formatAddr : "unknown") + "\n"
-                    + "Memory: " + (f.memBlockName != null ? f.memBlockName : "unknown") +
-                    (f.memPerms != null ? (" perms=" + f.memPerms) : "") + "\n"
-                    + (f.reason != null ? ("Reason: " + f.reason) : ""));
-        } else if ("BUFFER_OVERFLOW".equals(f.type) || "STACK_OVERFLOW".equals(f.type)) {
-            details.setText("Function: " + f.function + "\n"
-                    + "Call address: " + (f.callAddress != null ? f.callAddress : f.freeAddress) + "\n"
-                    + "Target: " + (f.targetSymbol != null ? f.targetSymbol : "unknown") + "\n"
-                    + "Match mode: " + (f.matchMode != null ? f.matchMode : "unknown") + "\n"
-                    + "Buffer: " + formatStorage(f.storageLocation) +
-                    (f.bufSize != null ? (" (size=" + f.bufSize + ")") : "") +
-                    (f.bufSizeProof != null ? ("\nBuf size proof: " + f.bufSizeProof) : "") +
-                    (f.writeSize != null ? ("\nWrite size: 0x" + Long.toHexString(f.writeSize)) : "") +
-                    (f.overflowReason != null ? ("\nReason: " + f.overflowReason) : ""));
-        } else {
-            details.setText("Function: " + f.function + "\n"
-                    + "Free address: " + f.freeAddress + "\n"
-                    + "Storage location: " + formatStorage(f.storageLocation) + "\n"
-                    + "Escaped: " + f.escaped + "  |  Nullified: " + f.nullified + "  |  Dangling slot: " + f.danglingSlot);
+        details.setText(buildUnpatchableText(f));
+        details.setVisible(false);
+        showDetails.addActionListener(e -> {
+            boolean now = !details.isVisible();
+            details.setVisible(now);
+            showDetails.setText(now ? "Hide details" : "Show details");
+            card.revalidate();
+            card.repaint();
+        });
+
+        JPanel south = new JPanel();
+        south.setOpaque(false);
+        south.setLayout(new BoxLayout(south, BoxLayout.Y_AXIS));
+        JPanel footer = new JPanel(new BorderLayout());
+        footer.setOpaque(false);
+        footer.add(showDetails, BorderLayout.EAST);
+        south.add(footer);
+        south.add(details);
+
+        if (enableExplainUI) {
+            ExplainBundle bundle = ExplainBuilder.explainFinding(f);
+            warnIfExplainMissingForFinding(f, bundle);
+            ExplainPanel explain = new ExplainPanel(bundle);
+            south.add(explain);
         }
-        card.add(details, BorderLayout.CENTER);
-
-        if (f.patchPlan != null) {
-            JPanel footer = new JPanel(new BorderLayout());
-            footer.setOpaque(false);
-
-            JTextArea patchInfo = new JTextArea();
-            patchInfo.setEditable(false);
-            patchInfo.setOpaque(false);
-            patchInfo.setLineWrap(true);
-            patchInfo.setWrapStyleWord(true);
-            patchInfo.setFont(patchInfo.getFont().deriveFont(Font.PLAIN, 12f));
-            String mode = (f.patchPlan.kind != null && f.patchPlan.kind != PatchPlan.Kind.FREE_SLOT_CLEAR)
-                    ? (f.patchPlan.kind == PatchPlan.Kind.PRINTF_FORCE_STRING ? "PRINTF_FORCE_S" : f.patchPlan.kind.name())
-                    : (f.patchPlan.mode != null ? f.patchPlan.mode.name() : "UNKNOWN");
-            String action = f.patchPlan.kind == PatchPlan.Kind.PRINTF_FORCE_STRING
-                    ? "printf(\"%s\", " + (f.formatExpr != null ? f.formatExpr : "buf") + ")"
-                    : PatchPresentation.patchAction(f.storageLocation, f.patchPlan);
-            String source = f.patchPlan.kind == PatchPlan.Kind.PRINTF_FORCE_STRING
-                    ? "Format source: " + (f.formatExpr != null ? f.formatExpr : "unknown")
-                    : PatchPresentation.patchDataSource(f.storageLocation, f.patchPlan);
-            StringBuilder patchText = new StringBuilder();
-            patchText.append("Patch action: ").append(action).append("\n");
-            patchText.append("Patch mode: ").append(mode).append("\n");
-            if (f.patchConfidence != null) {
-                patchText.append("Patch confidence: ").append(f.patchConfidence).append("\n");
-            }
-            if (f.patchWarning != null) {
-                patchText.append("Warning: ").append(f.patchWarning).append("\n");
-            }
-            patchText.append(source);
-            patchInfo.setText(patchText.toString());
-            footer.add(patchInfo, BorderLayout.CENTER);
-
-            JButton tryPatch = new JButton("try".equalsIgnoreCase(f.patchConfidence) ? "try_patch (TRY)" : "try_patch");
-            String tip = PatchPresentation.tooltip(f.patchPlan);
-            if (tip != null) {
-                tryPatch.setToolTipText("<html>" + tip.replace("\n", "<br/>") + "</html>");
-            }
-            tryPatch.addActionListener(e -> runPatchAsync(f.patchPlan, tryPatch));
-            footer.add(tryPatch, BorderLayout.EAST);
-            card.add(footer, BorderLayout.SOUTH);
-        } else {
-            String reason = PatchPresentation.humanRejectReason(f.patchRejectReason);
-            JTextField reject = buildSelectableField("Unpatchable reason: " + reason);
-            reject.setBorder(new EmptyBorder(6, 0, 0, 0));
-            reject.setOpaque(false);
-            card.add(reject, BorderLayout.SOUTH);
-        }
-
+        card.add(south, BorderLayout.SOUTH);
         return card;
+    }
+
+    private JPanel buildRiskWarningCard(ResultModel.RiskWarning w) {
+        boolean isMemcpy = w != null && "STACK_OVERFLOW_MEMCPY".equals(w.id);
+        Color fill = isMemcpy ? new Color(255, 235, 235) : new Color(255, 245, 245);
+        Color stroke = isMemcpy ? new Color(210, 90, 90) : new Color(230, 190, 190);
+        CardPanel card = new CardPanel(14, fill, stroke);
+        card.setLayout(new BorderLayout(6, 6));
+        card.setBorder(new EmptyBorder(10, 10, 10, 10));
+
+        String headerText;
+        if (isMemcpy) {
+            headerText = "STACK_OVERFLOW_MEMCPY" + "  |  DANGER" + "  |  Not auto-patchable";
+        } else {
+            headerText = (w.id != null ? w.id : "RISK_WARNING") +
+                    "  |  Risk: " + (w.severity != null ? w.severity : "UNKNOWN") +
+                    "  |  Not auto-patchable";
+        }
+        JComponent header;
+        if (isMemcpy) {
+            header = buildRiskHeader("STACK_OVERFLOW_MEMCPY  |  DANGER", "HIGH", "  |  Not auto-patchable", null);
+        } else {
+            String risk = w != null && w.severity != null ? w.severity : "UNKNOWN";
+            String type = w != null && w.id != null ? w.id : "RISK_WARNING";
+            header = buildRiskHeader(type, risk, "  |  Not auto-patchable", null);
+        }
+        card.add(header, BorderLayout.NORTH);
+
+        String dstSize = mapValue(w.details, "dst_size");
+        String maxLen = mapValue(w.details, "max_len");
+        String confidence = mapValue(w.details, "confidence");
+        String detailLine = "memcpy(dest[" + dstSize + "], len), maxLen=" + maxLen;
+
+        JTextArea summary = new JTextArea();
+        summary.setEditable(false);
+        summary.setOpaque(false);
+        summary.setLineWrap(true);
+        summary.setWrapStyleWord(true);
+        summary.setFont(summary.getFont().deriveFont(Font.PLAIN, 12f));
+        if (isMemcpy) {
+            summary.setText("User-controlled length copied into a stack buffer. Exploitation likely. Manual fix required.");
+        } else {
+            summary.setText("Non-auto-patchable risk warning.");
+        }
+        card.add(summary, BorderLayout.CENTER);
+
+        JButton showDetails = new JButton("Show details");
+        JTextArea details = new JTextArea();
+        details.setEditable(false);
+        details.setOpaque(false);
+        details.setLineWrap(true);
+        details.setWrapStyleWord(true);
+        details.setFont(details.getFont().deriveFont(Font.PLAIN, 12f));
+        if (isMemcpy) {
+            details.setText("Technical details:\n"
+                    + "• Function: " + (w.function != null ? w.function : "unknown") + "\n"
+                    + "• Call address: " + (w.callAddress != null ? w.callAddress : "unknown") + "\n"
+                    + "• Evidence: dest buffer size=" + dstSize + ", max observed/proved len=" + maxLen + "\n"
+                    + "• Confidence: " + confidence);
+        } else {
+            details.setText("Technical details:\n"
+                    + "• Function: " + (w.function != null ? w.function : "unknown") + "\n"
+                    + "• Call address: " + (w.callAddress != null ? w.callAddress : "unknown") + "\n"
+                    + "• " + detailLine + "\n"
+                    + "• Confidence: " + confidence);
+        }
+        details.setVisible(false);
+        showDetails.addActionListener(e -> {
+            boolean now = !details.isVisible();
+            details.setVisible(now);
+            showDetails.setText(now ? "Hide details" : "Show details");
+            card.revalidate();
+            card.repaint();
+        });
+
+        JPanel south = new JPanel();
+        south.setOpaque(false);
+        south.setLayout(new BoxLayout(south, BoxLayout.Y_AXIS));
+        JPanel footer = new JPanel(new BorderLayout());
+        footer.setOpaque(false);
+        footer.add(showDetails, BorderLayout.EAST);
+        south.add(footer);
+        south.add(details);
+        card.add(south, BorderLayout.SOUTH);
+        return card;
+    }
+
+    private JPanel buildPatchPlanSummaryPanel(ResultModel model,
+                                             List<ResultModel.Finding> findings,
+                                             long safeAutoPatches,
+                                             long reviewRequired,
+                                             long unpatchable) {
+        CardPanel card = new CardPanel(14, new Color(248, 250, 255), new Color(210, 218, 230));
+        card.setLayout(new BorderLayout(6, 6));
+        card.setBorder(new EmptyBorder(10, 10, 10, 10));
+
+        JTextField title = buildSelectableField("Patch Plan Summary");
+        title.setFont(title.getFont().deriveFont(Font.BOLD, 13f));
+        title.setOpaque(false);
+        card.add(title, BorderLayout.NORTH);
+
+        JTextArea body = new JTextArea();
+        body.setEditable(false);
+        body.setOpaque(false);
+        body.setLineWrap(true);
+        body.setWrapStyleWord(true);
+        body.setFont(body.getFont().deriveFont(Font.PLAIN, 12f));
+
+        String impact = buildBinaryImpactSummary(findings);
+        String next = buildRecommendedNextAction(safeAutoPatches, reviewRequired, unpatchable, model != null ? model.getRiskWarnings() : null);
+
+        StringBuilder sb = new StringBuilder();
+        sb.append("✔ ").append(safeAutoPatches).append(" safe auto-patch available\n");
+        sb.append("⚠ ").append(reviewRequired).append(" patch requires manual review\n");
+        sb.append("✘ ").append(unpatchable).append(" finding(s) currently unpatchable\n");
+        sb.append("Binary impact: ").append(impact).append("\n");
+        sb.append("Recommended next action: ").append(next);
+        body.setText(sb.toString());
+        card.add(body, BorderLayout.CENTER);
+
+        // Keep existing mode breakdown available without re-scoring findings.
+        Map<String, Long> modes = PatchPresentation.modeBreakdown(model);
+        if (!modes.isEmpty()) {
+            String modeLine = modes.entrySet().stream()
+                    .map(e -> e.getKey() + "=" + e.getValue())
+                    .collect(Collectors.joining("  "));
+            JTextField modeSummary = buildSelectableField("Patch modes: " + modeLine);
+            modeSummary.setBorder(BorderFactory.createEmptyBorder(6, 0, 0, 0));
+            modeSummary.setOpaque(false);
+            card.add(modeSummary, BorderLayout.SOUTH);
+        }
+        return card;
+    }
+
+    private JTextField buildMutedLine(String text) {
+        JTextField t = buildSelectableField(text);
+        t.setBorder(new EmptyBorder(0, 8, 8, 8));
+        t.setOpaque(false);
+        t.setForeground(new Color(90, 90, 90));
+        return t;
+    }
+
+    private boolean isSafeAutoPatch(ResultModel.Finding f) {
+        if (f == null || f.patchPlan == null) {
+            return false;
+        }
+        String c = f.patchConfidence;
+        return c != null && "safe".equalsIgnoreCase(c.trim());
+    }
+
+    private boolean isHighRisk(ResultModel.Finding f) {
+        if (f == null || f.risk == null) {
+            return false;
+        }
+        return "HIGH".equalsIgnoreCase(f.risk.trim());
+    }
+
+    private String buildBinaryImpactSummary(List<ResultModel.Finding> findings) {
+        if (findings == null) {
+            return "unknown";
+        }
+        PatchPlan anyPlan = null;
+        for (ResultModel.Finding f : findings) {
+            if (f != null && f.patchPlan != null) {
+                anyPlan = f.patchPlan;
+                break;
+            }
+        }
+        if (anyPlan == null) {
+            return "no patch plan available (analysis-only)";
+        }
+        String tip = PatchPresentation.tooltip(anyPlan);
+        if (tip == null || tip.isBlank()) {
+            return ".eh_frame injection patch (details unavailable)";
+        }
+        String first = tip.split("\\n")[0];
+        String second = tip.contains("\\n") ? tip.split("\\n")[1] : "";
+        String s = first;
+        if (!second.isBlank()) {
+            s += "; " + second.replace("Jump: ", "flow: ");
+        }
+        return s;
+    }
+
+    private String buildRecommendedNextAction(long safeAutoPatches,
+                                              long reviewRequired,
+                                              long unpatchable,
+                                              List<ResultModel.RiskWarning> warnings) {
+        if (safeAutoPatches > 0) {
+            return "Apply safe auto-patch" + (safeAutoPatches > 1 ? "es" : "");
+        }
+        if (reviewRequired > 0) {
+            return "Review patch candidates marked TRY / warning, then Try Patch";
+        }
+        if (warnings != null) {
+            for (ResultModel.RiskWarning w : warnings) {
+                if (w != null && "STACK_OVERFLOW_MEMCPY".equals(w.id)) {
+                    return "Manual fix required: review memcpy stack overflow";
+                }
+            }
+        }
+        if (unpatchable > 0) {
+            return "Manual review required: unpatchable findings need a human fix";
+        }
+        return "No action";
+    }
+
+    private String buildWhySafeText(ResultModel.Finding f) {
+        if (f == null || f.patchPlan == null) {
+            return "No patch plan.";
+        }
+        String confidence = f.patchConfidence != null ? f.patchConfidence : "unknown";
+        String action = f.patchPlan.kind == PatchPlan.Kind.PRINTF_FORCE_STRING
+                ? ("printf(\"%s\", " + (f.formatExpr != null ? f.formatExpr : "buf") + ")")
+                : PatchPresentation.patchAction(f.storageLocation, f.patchPlan);
+        String source = f.patchPlan.kind == PatchPlan.Kind.PRINTF_FORCE_STRING
+                ? ("Format source: " + (f.formatExpr != null ? f.formatExpr : "unknown"))
+                : PatchPresentation.patchDataSource(f.storageLocation, f.patchPlan);
+        String tip = PatchPresentation.tooltip(f.patchPlan);
+
+        StringBuilder sb = new StringBuilder();
+        sb.append("Rationale (presentation-only, derived from existing fields):\n");
+        sb.append("• Patch confidence: ").append(confidence).append("\n");
+        if (f.patchWarning != null && !f.patchWarning.isBlank()) {
+            sb.append("• Warning: ").append(f.patchWarning).append("\n");
+        }
+        sb.append("• Effect: ").append(action).append("\n");
+        if (source != null && !source.isBlank()) {
+            sb.append("• ").append(source).append("\n");
+        }
+        if (tip != null && !tip.isBlank()) {
+            sb.append("• Binary impact (planner output): ").append(tip.replace("\n", " | ")).append("\n");
+        }
+        if (!isSafeAutoPatch(f)) {
+            sb.append("• Note: confidence != safe → treat as review-required\n");
+        }
+        return sb.toString().trim();
+    }
+
+    private String buildUnpatchableText(ResultModel.Finding f) {
+        if (f == null) {
+            return "Unknown finding.";
+        }
+        DanglingPointerDetails dp = danglingDetailsOrNull(f);
+        if (dp != null) {
+            String eligibility = (dp.eligibilityLevel != null && !dp.eligibilityLevel.isBlank()) ? dp.eligibilityLevel : "DROP";
+            boolean hasPlan = f.patchPlan != null;
+            String action = danglingPatchActionLabel(dp, hasPlan);
+            String reason = (dp.eligibilityReason != null && !dp.eligibilityReason.isEmpty())
+                    ? dp.eligibilityReason
+                    : PatchPresentation.humanRejectReason(f.patchRejectReason);
+            StringBuilder sb = new StringBuilder();
+            sb.append("Function: ").append(f.function != null ? f.function : "unknown").append("\n");
+            sb.append("Call address: ").append(f.callAddress != null ? f.callAddress : (f.freeAddress != null ? f.freeAddress : "unknown")).append("\n");
+            if (f.section != null) {
+                sb.append("Section: ").append(f.section).append("\n");
+            }
+            if (f.storageLocation != null) {
+                sb.append("Storage: ").append(formatStorage(f.storageLocation)).append("\n");
+            }
+            sb.append("Patch Eligibility: ").append(eligibility).append("\n");
+            sb.append("Patch Action: ").append(action).append("\n");
+            if (reason != null && !reason.isBlank()) {
+                sb.append("Reason: ").append(reason).append("\n");
+            }
+            sb.append("Note: Dangling Pointer uses the new eligibility model; patch plan may be absent even when eligible.\n");
+            return sb.toString().trim();
+        }
+        String reason = PatchPresentation.humanRejectReason(f.patchRejectReason);
+        StringBuilder sb = new StringBuilder();
+        sb.append("Function: ").append(f.function != null ? f.function : "unknown").append("\n");
+        sb.append("Call address: ").append(f.callAddress != null ? f.callAddress : (f.freeAddress != null ? f.freeAddress : "unknown")).append("\n");
+        if (f.targetSymbol != null) {
+            sb.append("Target: ").append(f.targetSymbol).append("\n");
+        }
+        if (f.section != null) {
+            sb.append("Section: ").append(f.section).append("\n");
+        }
+        if (f.storageLocation != null) {
+            sb.append("Storage: ").append(formatStorage(f.storageLocation)).append("\n");
+        }
+
+        sb.append("Reason: ").append(reason).append("\n");
+
+        // Impact assessment: derived from existing flags/fields only.
+        List<String> impactBits = new ArrayList<>();
+        impactBits.add("risk=" + (f.risk != null ? f.risk : "UNKNOWN"));
+        impactBits.add("escaped=" + escapedForPresentation(f));
+        impactBits.add("nullified=" + f.nullified);
+        impactBits.add("danglingSlot=" + f.danglingSlot);
+        if (f.overflowReason != null && !f.overflowReason.isBlank()) {
+            impactBits.add("overflowReason=" + f.overflowReason);
+        }
+        sb.append("Impact assessment: ").append(String.join(", ", impactBits)).append("\n");
+
+        sb.append("Future support hint: ").append(futureSupportHint(f.patchRejectReason)).append("\n");
+        return sb.toString().trim();
+    }
+
+    private DanglingPointerDetails danglingDetailsOrNull(ResultModel.Finding f) {
+        if (f == null) {
+            return null;
+        }
+        if (f.details instanceof DanglingPointerDetails dp) {
+            return dp;
+        }
+        // Type string fallback for safety; details is the preferred source.
+        return null;
+    }
+
+    private String danglingPatchStatusLabel(DanglingPointerDetails dp, boolean hasPlan) {
+        if (dp == null) {
+            return "Patchable: NO";
+        }
+        String level = (dp.eligibilityLevel != null && !dp.eligibilityLevel.isBlank()) ? dp.eligibilityLevel : "DROP";
+        if ("DROP".equals(level) || !dp.canPatch) {
+            return "Patch Skipped";
+        }
+        if (!hasPlan) {
+            return "Patch Eligible (Not Applied)";
+        }
+        return "Patch Eligible";
+    }
+
+    private String danglingPatchActionLabel(DanglingPointerDetails dp, boolean hasPlan) {
+        if (dp == null) {
+            return "Skipped";
+        }
+        String level = (dp.eligibilityLevel != null && !dp.eligibilityLevel.isBlank()) ? dp.eligibilityLevel : "DROP";
+        if ("DROP".equals(level) || !dp.canPatch) {
+            return "Skipped";
+        }
+        return hasPlan ? "Planned" : "Not Applied";
+    }
+
+    private String danglingPatchTooltipHtml(DanglingPointerDetails dp, boolean hasPlan) {
+        if (dp == null) {
+            return null;
+        }
+        String level = (dp.eligibilityLevel != null && !dp.eligibilityLevel.isBlank()) ? dp.eligibilityLevel : "DROP";
+        String action = danglingPatchActionLabel(dp, hasPlan);
+        String reason = (dp.eligibilityReason != null && !dp.eligibilityReason.isEmpty()) ? dp.eligibilityReason : null;
+        StringBuilder sb = new StringBuilder();
+        sb.append("<html>");
+        sb.append("Patch Eligibility: ").append(escapeHtml(level)).append("<br/>");
+        sb.append("Patch Action: ").append(escapeHtml(action));
+        if (reason != null && !reason.isBlank()) {
+            sb.append("<br/>");
+            sb.append("Reason: ").append(escapeHtml(reason));
+        }
+        sb.append("</html>");
+        return sb.toString();
+    }
+
+    private String escapeHtml(String s) {
+        if (s == null) {
+            return "";
+        }
+        return s.replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+                .replace("\"", "&quot;");
+    }
+
+    private String futureSupportHint(String rawRejectReason) {
+        String r = rawRejectReason != null ? rawRejectReason.toLowerCase(Locale.ROOT) : "";
+        if (r.contains("scale") || r.contains("scaled")) {
+            return "scaled-index rewrite or runtime guard";
+        }
+        if (r.contains(".eh_frame")) {
+            return "alternative patch arena or non-.eh_frame strategy";
+        }
+        if (r.contains("rel32") || r.contains("out of range") || r.contains("rip")) {
+            return "range-extension trampoline or different hook strategy";
+        }
+        if (r.contains("format") || r.contains("printf")) {
+            return "stronger format resolution or safer rewrite strategy";
+        }
+        if (r.contains("buf") || r.contains("buffer") || r.contains("nbyte")) {
+            return "runtime clamp/guard support for more cases";
+        }
+        return "planner support for this storage form, or add a runtime guard";
     }
 
     private void runPatchAsync(PatchPlan plan, JButton button) {
@@ -254,9 +943,16 @@ public class ReportDialog extends JDialog {
             return;
         }
         button.setEnabled(false);
-        javax.swing.SwingWorker<File, Void> worker = new javax.swing.SwingWorker<>() {
+        javax.swing.SwingWorker<PatchResult, Void> worker = new javax.swing.SwingWorker<>() {
+            private List<PatchPlan> inputPlans;
+            private List<SelectedPatchPlan> decided;
+
             @Override
-            protected File doInBackground() throws Exception {
+            protected PatchResult doInBackground() throws Exception {
+                inputPlans = java.util.List.of(plan);
+                if (enableExplainUI) {
+                    decided = safeSelectForExplain(binary, inputPlans);
+                }
                 return PatchApplier.apply(binary, plan);
             }
 
@@ -264,11 +960,37 @@ public class ReportDialog extends JDialog {
             protected void done() {
                 button.setEnabled(true);
                 try {
-                    File out = get();
-                    javax.swing.JOptionPane.showMessageDialog(ReportDialog.this,
-                            "Patched ELF written to:\n" + out.getAbsolutePath(),
-                            "Patch complete",
-                            javax.swing.JOptionPane.INFORMATION_MESSAGE);
+                    PatchResult r = get();
+                    if (r != null && r.outcome == PatchResult.Outcome.NOOP) {
+                        showNoopDialog(r, inputPlans, decided);
+                        return;
+                    }
+                    File out = r != null ? r.outputElf : null;
+                    if (out == null) {
+                        JOptionPane.showMessageDialog(ReportDialog.this,
+                                "Patch failed: missing output ELF",
+                                "Patch failed",
+                                JOptionPane.ERROR_MESSAGE);
+                        return;
+                    }
+                    if (enableExplainUI) {
+                        showPatchCompleteDialog(out, r, inputPlans, decided);
+                    } else {
+                        String msg = "Patched ELF written to:\n" + out.getAbsolutePath() + (r != null ? ("\nApplied: " + r.appliedCount) : "");
+                        Object[] options = new Object[]{"OK", "Show injected payloads"};
+                        int choice = JOptionPane.showOptionDialog(
+                                ReportDialog.this,
+                                msg,
+                                "Patch complete",
+                                JOptionPane.DEFAULT_OPTION,
+                                JOptionPane.INFORMATION_MESSAGE,
+                                null,
+                                options,
+                                options[0]);
+                        if (choice == 1) {
+                            showInjectedPayloadsDialog(out, inputPlans);
+                        }
+                    }
                 } catch (Exception ex) {
                     javax.swing.JOptionPane.showMessageDialog(ReportDialog.this,
                             "Patch failed: " + ex.getMessage(),
@@ -278,6 +1000,384 @@ public class ReportDialog extends JDialog {
             }
         };
         worker.execute();
+    }
+
+    private void runBatchPatchAsync(List<ResultModel.Finding> selected) {
+        if (selected == null || selected.isEmpty() || binary == null || patchSelectedButton == null) {
+            return;
+        }
+        patchSelectedButton.setEnabled(false);
+
+        javax.swing.SwingWorker<PatchResult, Void> worker = new javax.swing.SwingWorker<>() {
+            private int appliedCount;
+            private java.util.List<PatchPlan> inputPlans;
+            private List<SelectedPatchPlan> decided;
+
+            @Override
+            protected PatchResult doInBackground() throws Exception {
+                java.util.ArrayList<PatchPlan> plans = new java.util.ArrayList<>();
+                for (ResultModel.Finding f : selected) {
+                    if (f == null || f.patchPlan == null) {
+                        continue;
+                    }
+                    plans.add(f.patchPlan);
+                }
+                inputPlans = java.util.List.copyOf(plans);
+
+                if (enableExplainUI) {
+                    decided = safeSelectForExplain(binary, inputPlans);
+                }
+
+                PatchResult r = PatchApplier.applyAll(binary, plans);
+                appliedCount = r != null ? r.appliedCount : 0;
+                return r;
+            }
+
+            @Override
+            protected void done() {
+                updatePatchSelectedState();
+                try {
+                    PatchResult r = get();
+                    if (r != null && r.outcome == PatchResult.Outcome.NOOP) {
+                        showNoopDialog(r, inputPlans, decided);
+                        return;
+                    }
+                    File out = r != null ? r.outputElf : null;
+                    if (out == null) {
+                        JOptionPane.showMessageDialog(ReportDialog.this,
+                                "Patch failed: missing output ELF",
+                                "Patch failed",
+                                JOptionPane.ERROR_MESSAGE);
+                        return;
+                    }
+                    if (enableExplainUI) {
+                        showPatchCompleteDialog(out, r, inputPlans, decided);
+                    } else {
+                        String msg = "Patched ELF written to:\n" + out.getAbsolutePath() + "\nApplied: " + appliedCount;
+                        Object[] options = new Object[]{"OK", "Show injected payloads"};
+                        int choice = JOptionPane.showOptionDialog(
+                                ReportDialog.this,
+                                msg,
+                                "Patch complete",
+                                JOptionPane.DEFAULT_OPTION,
+                                JOptionPane.INFORMATION_MESSAGE,
+                                null,
+                                options,
+                                options[0]);
+                        if (choice == 1) {
+                            showInjectedPayloadsDialog(out, inputPlans);
+                        }
+                    }
+                } catch (Exception ex) {
+                    JOptionPane.showMessageDialog(ReportDialog.this,
+                            "Patch failed: " + ex.getMessage(),
+                            "Patch failed",
+                            JOptionPane.ERROR_MESSAGE);
+                }
+            }
+        };
+        worker.execute();
+    }
+
+    private void showNoopDialog(PatchResult r, java.util.List<PatchPlan> inputPlans, List<SelectedPatchPlan> decided) {
+        String message = formatNoopMessage(r);
+        if (!enableExplainUI) {
+            Object[] options = new Object[]{"OK", "Show rejected patches"};
+            int choice = JOptionPane.showOptionDialog(
+                    ReportDialog.this,
+                    message,
+                    "No applicable patches",
+                    JOptionPane.DEFAULT_OPTION,
+                    JOptionPane.INFORMATION_MESSAGE,
+                    null,
+                    options,
+                    options[0]);
+            if (choice == 1) {
+                showRejectedPatchesDialog(inputPlans);
+            }
+            return;
+        }
+
+        // Debug-only: include decision explain blocks (read-only).
+        JDialog d = new JDialog(this, "No applicable patches", true);
+        d.setLayout(new BorderLayout(8, 8));
+        d.setPreferredSize(new Dimension(860, 620));
+
+        JPanel content = new JPanel();
+        content.setOpaque(false);
+        content.setLayout(new BoxLayout(content, BoxLayout.Y_AXIS));
+        content.setBorder(new EmptyBorder(10, 10, 10, 10));
+
+        JTextArea head = new JTextArea(message);
+        head.setEditable(false);
+        head.setOpaque(false);
+        head.setLineWrap(true);
+        head.setWrapStyleWord(true);
+        head.setFont(head.getFont().deriveFont(Font.PLAIN, 12f));
+        content.add(head);
+
+        if (decided == null && inputPlans != null) {
+            decided = safeSelectForExplain(binary, inputPlans);
+        }
+        addDecisionExplainBlocks(content, decided);
+
+        d.add(wrapInScroll(content), BorderLayout.CENTER);
+
+        JPanel buttons = new JPanel(new BorderLayout());
+        JButton rejected = new JButton("Show rejected patches");
+        rejected.addActionListener(e -> {
+            d.dispose();
+            showRejectedPatchesDialog(inputPlans);
+        });
+        JButton ok = new JButton("OK");
+        ok.addActionListener(e -> d.dispose());
+        JPanel right = new JPanel();
+        right.add(rejected);
+        right.add(ok);
+        buttons.add(right, BorderLayout.EAST);
+        d.add(buttons, BorderLayout.SOUTH);
+
+        d.pack();
+        d.setLocationRelativeTo(this);
+        d.setVisible(true);
+    }
+
+    private void showPatchCompleteDialog(File out, PatchResult r, java.util.List<PatchPlan> inputPlans, List<SelectedPatchPlan> decided) {
+        if (out == null) {
+            return;
+        }
+        String msg = "Patched ELF written to:\n" + out.getAbsolutePath() + (r != null ? ("\nApplied: " + r.appliedCount) : "");
+
+        JDialog d = new JDialog(this, "Patch complete", true);
+        d.setLayout(new BorderLayout(8, 8));
+        d.setPreferredSize(new Dimension(860, 620));
+
+        JPanel content = new JPanel();
+        content.setOpaque(false);
+        content.setLayout(new BoxLayout(content, BoxLayout.Y_AXIS));
+        content.setBorder(new EmptyBorder(10, 10, 10, 10));
+
+        JTextArea head = new JTextArea(msg);
+        head.setEditable(false);
+        head.setOpaque(false);
+        head.setLineWrap(true);
+        head.setWrapStyleWord(true);
+        head.setFont(head.getFont().deriveFont(Font.PLAIN, 12f));
+        content.add(head);
+
+        if (decided == null && inputPlans != null) {
+            decided = safeSelectForExplain(binary, inputPlans);
+        }
+        addDecisionExplainBlocks(content, decided);
+
+        d.add(wrapInScroll(content), BorderLayout.CENTER);
+
+        JPanel buttons = new JPanel(new BorderLayout());
+        JButton payloads = new JButton("Show injected payloads");
+        payloads.addActionListener(e -> {
+            d.dispose();
+            showInjectedPayloadsDialog(out, inputPlans);
+        });
+        JButton ok = new JButton("OK");
+        ok.addActionListener(e -> d.dispose());
+        JPanel right = new JPanel();
+        right.add(payloads);
+        right.add(ok);
+        buttons.add(right, BorderLayout.EAST);
+        d.add(buttons, BorderLayout.SOUTH);
+
+        d.pack();
+        d.setLocationRelativeTo(this);
+        d.setVisible(true);
+    }
+
+    private void addDecisionExplainBlocks(JPanel content, List<SelectedPatchPlan> decided) {
+        if (content == null) {
+            return;
+        }
+        if (decided == null || decided.isEmpty()) {
+            content.add(buildMutedLine("(no decision explain available)"));
+            return;
+        }
+        content.add(buildMutedLine("Decision explain (debug-only):"));
+        for (SelectedPatchPlan sp : decided) {
+            if (sp == null || sp.decision == null) {
+                continue;
+            }
+            ExplainBundle b = ExplainBuilder.explainDecision(sp.decision);
+            if (b == null || b.entries == null || b.entries.isEmpty()) {
+                System.err.println("[explain-ui][warn] decision explain empty: status=" + sp.decision.selectionStatus);
+                continue;
+            }
+            for (ExplainEntry e : b.entries) {
+                if (e == null || e.level == null) {
+                    System.err.println("[explain-ui][warn] decision explain missing level: status=" + sp.decision.selectionStatus);
+                }
+            }
+            content.add(new ExplainPanel(b));
+        }
+    }
+
+    private static List<SelectedPatchPlan> safeSelectForExplain(File currentElf, List<PatchPlan> plans) {
+        try {
+            return PatchPlanSelector.select(currentElf, plans, PatchPlanSelector.Options.fromSystemProperties());
+        } catch (Throwable t) {
+            System.err.println("[explain-ui][warn] selector failed for explain: " + t.getMessage());
+            return null;
+        }
+    }
+
+    private static void warnIfExplainMissingForFinding(ResultModel.Finding f, ExplainBundle bundle) {
+        if (f == null) {
+            return;
+        }
+        boolean requires = "CONFIRMED".equals(f.confidence)
+                && f.evidence != null
+                && !f.evidence.isEmpty();
+        if (!requires) {
+            return;
+        }
+
+        int entries = bundle != null && bundle.entries != null ? bundle.entries.size() : 0;
+        if (entries < 1) {
+            System.err.println("[explain-ui][warn] missing finding explain: kind=" + (f.type != null ? f.type : "unknown") + " evidence=" + f.evidence.size());
+            return;
+        }
+        for (ExplainEntry e : bundle.entries) {
+            if (e == null || e.level == null) {
+                System.err.println("[explain-ui][warn] finding explain missing level: kind=" + (f.type != null ? f.type : "unknown") + " evidence=" + f.evidence.size());
+            }
+        }
+    }
+
+    private void showRejectedPatchesDialog(java.util.List<PatchPlan> inputPlans) {
+        JDialog d = new JDialog(this, "Rejected patches", true);
+        d.setLayout(new BorderLayout(8, 8));
+        d.setPreferredSize(new Dimension(860, 620));
+
+        String text = RejectedPatchPreview.buildReport(binary, inputPlans);
+        JTextArea area = new JTextArea(text);
+        area.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
+        area.setEditable(false);
+        area.setLineWrap(false);
+
+        JScrollPane scroll = new JScrollPane(area);
+        d.add(scroll, BorderLayout.CENTER);
+
+        JPanel buttons = new JPanel(new BorderLayout());
+        JButton copy = new JButton("Copy");
+        copy.addActionListener(e -> copyToClipboard(text));
+        JButton close = new JButton("Close");
+        close.addActionListener(e -> d.dispose());
+
+        JPanel right = new JPanel();
+        right.add(copy);
+        right.add(close);
+        buttons.add(right, BorderLayout.EAST);
+        d.add(buttons, BorderLayout.SOUTH);
+
+        d.pack();
+        d.setLocationRelativeTo(this);
+        d.setVisible(true);
+    }
+
+    private void showInjectedPayloadsDialog(File patchedElf, java.util.List<PatchPlan> inputPlans) {
+        if (patchedElf == null || !patchedElf.isFile()) {
+            JOptionPane.showMessageDialog(this,
+                    "Missing patched ELF file",
+                    "Injected payloads",
+                    JOptionPane.ERROR_MESSAGE);
+            return;
+        }
+
+        JDialog d = new JDialog(this, "Injected payloads", true);
+        d.setLayout(new BorderLayout(8, 8));
+        d.setPreferredSize(new Dimension(860, 620));
+
+        String text = RejectedPatchPreview.buildReport(patchedElf, inputPlans, RejectedPatchPreview.Mode.SELECTED_ONLY);
+        JTextArea area = new JTextArea(text);
+        area.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
+        area.setEditable(false);
+        area.setLineWrap(false);
+
+        JScrollPane scroll = new JScrollPane(area);
+        d.add(scroll, BorderLayout.CENTER);
+
+        JPanel buttons = new JPanel(new BorderLayout());
+        JButton copy = new JButton("Copy");
+        copy.addActionListener(e -> copyToClipboard(text));
+        JButton close = new JButton("Close");
+        close.addActionListener(e -> d.dispose());
+
+        JPanel right = new JPanel();
+        right.add(copy);
+        right.add(close);
+        buttons.add(right, BorderLayout.EAST);
+        d.add(buttons, BorderLayout.SOUTH);
+
+        d.pack();
+        d.setLocationRelativeTo(this);
+        d.setVisible(true);
+    }
+
+    private static String formatNoopMessage(PatchResult r) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("All detected patch candidates were safely skipped.\n\n");
+
+        sb.append("Reason:\n");
+        if (r != null && r.dropReasons != null && !r.dropReasons.isEmpty()) {
+            for (var e : r.dropReasons.entrySet()) {
+                String reason = e.getKey();
+                Integer count = e.getValue();
+                sb.append("• ").append(reason);
+                if (count != null && count > 1) {
+                    sb.append(" (x").append(count).append(")");
+                }
+                sb.append("\n");
+
+                String detail = (r.dropReasonDetails != null) ? r.dropReasonDetails.get(reason) : null;
+                if (detail != null && !detail.isBlank()) {
+                    // Indent multi-line details for readability.
+                    for (String line : detail.split("\\n")) {
+                        if (line == null || line.isBlank()) {
+                            continue;
+                        }
+                        sb.append("    ").append(line).append("\n");
+                    }
+                } else if ("arena_budget_exceeded".equals(reason)) {
+                    // Backwards-compatible hint when detailed numbers are unavailable.
+                    sb.append("    hint=eh_frame has insufficient space\n");
+                }
+            }
+        } else {
+            sb.append("• No applicable patches\n");
+        }
+
+        sb.append("\nWhat this means:\n");
+        sb.append("• Analysis completed successfully\n");
+        sb.append("• The binary is not safely patchable using the current arena strategy\n\n");
+
+        sb.append("Suggestions:\n");
+        sb.append("• Patch the original (unmodified) ELF\n");
+        sb.append("• Enable another patch strategy (e.g. free-hook / shadow table)\n");
+        sb.append("• Use analysis-only mode to inspect candidates\n");
+
+        return sb.toString();
+    }
+
+    private List<ResultModel.Finding> collectSelectedFindings() {
+        return patchSelections.entrySet().stream()
+                .filter(e -> e.getValue() != null && e.getValue().isSelected())
+                .map(Map.Entry::getKey)
+                .collect(Collectors.toList());
+    }
+
+    private void updatePatchSelectedState() {
+        if (patchSelectedButton == null) {
+            return;
+        }
+        boolean any = patchSelections.values().stream().anyMatch(JCheckBox::isSelected);
+        patchSelectedButton.setEnabled(any);
     }
 
     private JPanel buildRawJson(String json) {
@@ -290,10 +1390,18 @@ public class ReportDialog extends JDialog {
         header.add(label, BorderLayout.WEST);
         JButton copy = new JButton("Copy JSON");
         copy.addActionListener(e -> copyToClipboard(json));
-        header.add(copy, BorderLayout.EAST);
+        JButton toggle = new JButton("Show JSON");
+        JPanel right = new JPanel();
+        right.setOpaque(false);
+        right.setLayout(new BoxLayout(right, BoxLayout.X_AXIS));
+        right.add(toggle);
+        right.add(javax.swing.Box.createHorizontalStrut(8));
+        right.add(copy);
+        header.add(right, BorderLayout.EAST);
         panel.add(header, BorderLayout.NORTH);
 
-        JTextArea area = new JTextArea(json);
+        String pretty = prettyPrintJsonForDisplay(json);
+        JTextArea area = new JTextArea(pretty);
         area.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
         area.setEditable(false);
         area.setLineWrap(true);
@@ -301,8 +1409,90 @@ public class ReportDialog extends JDialog {
         area.setRows(5);
 
         JScrollPane scroll = new JScrollPane(area);
+
+        // Collapsible by default to reduce vertical clutter.
+        scroll.setVisible(false);
+        toggle.addActionListener(e -> {
+            boolean now = !scroll.isVisible();
+            scroll.setVisible(now);
+            toggle.setText(now ? "Hide JSON" : "Show JSON");
+            panel.revalidate();
+            panel.repaint();
+        });
+
         panel.add(scroll, BorderLayout.CENTER);
         return panel;
+    }
+
+    private String prettyPrintJsonForDisplay(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return raw;
+        }
+        // Presentation-only pretty printer: preserves key ordering/values by not parsing or re-serializing.
+        StringBuilder out = new StringBuilder(raw.length() + 128);
+        int indent = 0;
+        boolean inString = false;
+        boolean escape = false;
+
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+
+            if (inString) {
+                out.append(c);
+                if (escape) {
+                    escape = false;
+                } else if (c == '\\') {
+                    escape = true;
+                } else if (c == '"') {
+                    inString = false;
+                }
+                continue;
+            }
+
+            // Skip existing whitespace outside strings.
+            if (Character.isWhitespace(c)) {
+                continue;
+            }
+
+            switch (c) {
+                case '"':
+                    inString = true;
+                    out.append(c);
+                    break;
+                case '{':
+                case '[':
+                    out.append(c);
+                    out.append('\n');
+                    indent++;
+                    appendIndent(out, indent);
+                    break;
+                case '}':
+                case ']':
+                    out.append('\n');
+                    indent = Math.max(0, indent - 1);
+                    appendIndent(out, indent);
+                    out.append(c);
+                    break;
+                case ',':
+                    out.append(c);
+                    out.append('\n');
+                    appendIndent(out, indent);
+                    break;
+                case ':':
+                    out.append(": ");
+                    break;
+                default:
+                    out.append(c);
+                    break;
+            }
+        }
+        return out.toString();
+    }
+
+    private void appendIndent(StringBuilder out, int indent) {
+        for (int i = 0; i < indent; i++) {
+            out.append("  ");
+        }
     }
 
     private String formatStorage(StorageLocation loc) {
@@ -317,6 +1507,16 @@ public class ReportDialog extends JDialog {
         Toolkit.getDefaultToolkit().getSystemClipboard().setContents(sel, null);
     }
 
+    private String formatReport(ResultModel model) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(formatFindings(model.getFindings()));
+        String risks = formatRiskWarnings(model.getRiskWarnings());
+        if (!risks.isBlank()) {
+            sb.append("\n").append(risks);
+        }
+        return sb.toString();
+    }
+
     private String formatFindings(List<ResultModel.Finding> findings) {
         StringBuilder sb = new StringBuilder();
         for (ResultModel.Finding f : findings) {
@@ -326,12 +1526,58 @@ public class ReportDialog extends JDialog {
                     .append(" | Function: ").append(f.function)
                     .append(" | Free: ").append(f.freeAddress)
                     .append(" | Storage: ").append(formatStorage(f.storageLocation))
-                    .append(" | Escaped: ").append(f.escaped)
+                    .append(" | Escaped: ").append(escapedForPresentation(f))
                     .append(" | Nullified: ").append(f.nullified)
                     .append(" | Dangling slot: ").append(f.danglingSlot)
                     .append("\n");
         }
         return sb.toString();
+    }
+
+    private boolean escapedForPresentation(ResultModel.Finding f) {
+        if (f == null) {
+            return false;
+        }
+        if (f.details instanceof DanglingPointerDetails d) {
+            return d.escaped;
+        }
+        return f.escaped;
+    }
+
+    private String formatRiskWarnings(List<ResultModel.RiskWarning> warnings) {
+        if (warnings == null || warnings.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("=== Security Risk Warnings ===\n");
+        for (ResultModel.RiskWarning w : warnings) {
+            if (w == null) {
+                continue;
+            }
+            String dstSize = mapValue(w.details, "dst_size");
+            String maxLen = mapValue(w.details, "max_len");
+            String confidence = mapValue(w.details, "confidence");
+            sb.append(w.id != null ? w.id : "UNKNOWN")
+                    .append(" | Risk: ").append(w.severity != null ? w.severity : "UNKNOWN")
+                    .append(" | Function: ").append(w.function != null ? w.function : "unknown")
+                    .append(" | Call: ").append(w.callAddress != null ? w.callAddress : "unknown")
+                    .append("\n");
+            sb.append("  memcpy(dest[").append(dstSize).append("], len), maxLen=")
+                    .append(maxLen).append(" (user-controlled)\n");
+            sb.append("  Confidence: ").append(confidence).append("\n");
+        }
+        return sb.toString();
+    }
+
+    private String mapValue(java.util.Map<String, Object> map, String key) {
+        if (map == null || key == null) {
+            return "unknown";
+        }
+        Object value = map.get(key);
+        if (value == null) {
+            return "unknown";
+        }
+        return String.valueOf(value);
     }
 
     private JTextField buildSelectableField(String text) {
@@ -342,6 +1588,46 @@ public class ReportDialog extends JDialog {
         field.setOpaque(false);
         field.setHorizontalAlignment(SwingConstants.LEFT);
         return field;
+    }
+
+    private JComponent buildRiskHeader(String type, String risk, String tail, String tooltipHtml) {
+        JPanel header = new JPanel();
+        header.setOpaque(false);
+        header.setLayout(new BoxLayout(header, BoxLayout.X_AXIS));
+
+        JLabel left = new JLabel(type + "  |  Risk: ");
+        JLabel mid = new JLabel(risk != null ? risk : "UNKNOWN");
+        JLabel right = new JLabel(tail != null ? tail : "");
+
+        Font font = left.getFont().deriveFont(Font.BOLD, 12f);
+        left.setFont(font);
+        mid.setFont(font);
+        right.setFont(font);
+
+        mid.setForeground(riskColor(mid.getForeground(), risk));
+
+        header.add(left);
+        header.add(mid);
+        header.add(right);
+
+        if (tooltipHtml != null) {
+            header.setToolTipText(tooltipHtml);
+        }
+        return header;
+    }
+
+    private Color riskColor(Color fallback, String risk) {
+        if (risk == null) {
+            return fallback;
+        }
+        String v = risk.trim().toUpperCase();
+        if ("WARN".equals(v)) {
+            return new Color(200, 155, 60);
+        }
+        if ("HIGH".equals(v)) {
+            return new Color(210, 90, 90);
+        }
+        return fallback;
     }
 
     private static class CardPanel extends JPanel {
