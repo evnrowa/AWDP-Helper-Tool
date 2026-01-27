@@ -529,8 +529,8 @@ public final class AnalysisContext {
                 continue;
             }
             String trimmed = line.trim();
-            if (trimmed.startsWith("证据：")) {
-                return trimmed.substring("证据：".length()).trim();
+            if (trimmed.startsWith("Evidence:")) {
+                return trimmed.substring("Evidence:".length()).trim();
             }
         }
         return null;
