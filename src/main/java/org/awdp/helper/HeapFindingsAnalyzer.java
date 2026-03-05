@@ -343,13 +343,15 @@ public final class HeapFindingsAnalyzer {
                     continue;
                 }
                 GuardFacts gf = guardsByFn.get(fn);
-                boolean sizeZeroAllowed = gf == null || !gf.sizeNonZeroGuard;
-                if (!sizeZeroAllowed) {
-                    continue;
-                }
 
                 for (FunctionRoleFacts.EditHit eh : rs.editHits) {
                     if (eh == null || eh.lenExpr == null) {
+                        continue;
+                    }
+                    boolean wrapperExcludesZero = eh.wrapperLenGuardSemantics == LenGuardSemantics.EXCLUDES_ZERO
+                            || eh.wrapperLenNonZeroGuarded;
+                    boolean sizeZeroAllowed = (gf == null || !gf.sizeNonZeroGuard) && !wrapperExcludesZero;
+                    if (!sizeZeroAllowed) {
                         continue;
                     }
                     if (!eh.lenUserControlled) {

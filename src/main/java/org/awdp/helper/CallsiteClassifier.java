@@ -54,6 +54,7 @@ public final class CallsiteClassifier {
             Integer wrapperLenParamIndex = null;
             String wrapperInnerCallee = null;
             boolean wrapperLenNonZeroGuarded = false;
+            LenGuardSemantics wrapperLenGuardSemantics = LenGuardSemantics.NONE;
 
             if (canon == CanonicalApi.OTHER && inputWrapperResolver != null && opc == PcodeOp.CALL) {
                 Function targetFn = resolveTargetFunction(program, op);
@@ -66,6 +67,7 @@ public final class CallsiteClassifier {
                         wrapperLenParamIndex = wi.lenParamIndex;
                         wrapperInnerCallee = wi.innerCallee;
                         wrapperLenNonZeroGuarded = wi.lenNonZeroGuarded;
+                        wrapperLenGuardSemantics = wi.lenGuardSemantics;
                     }
                 }
             }
@@ -102,7 +104,8 @@ public final class CallsiteClassifier {
             Varnode ret = op.getOutput();
             ControlFlowContext ctx = cfa.contextFor(caller, callsite);
             out.add(new CallsiteFact(caller, callsite, kind, canon, args, ret, raw, ctx,
-                    wrapperBufParamIndex, wrapperLenParamIndex, wrapperInnerCallee, wrapperLenNonZeroGuarded));
+                    wrapperBufParamIndex, wrapperLenParamIndex, wrapperInnerCallee,
+                    wrapperLenNonZeroGuarded, wrapperLenGuardSemantics));
         }
 
         return out;

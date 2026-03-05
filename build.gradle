@@ -291,12 +291,17 @@ tasks.register('checkPackageLayout') {
 tasks.named('check') {
     dependsOn tasks.named('verifyNoDuplicateClasses')
     dependsOn tasks.named('checkPackageLayout')
+    dependsOn tasks.named('runExecRegressionHarness')
+    dependsOn tasks.named('functionalCheck')
 }
 
 tasks.withType(JavaExec).configureEach {
     if (name.startsWith('run')) {
-        dependsOn tasks.named('verifyGuiClasspath')
         dependsOn tasks.named('verifyNoDuplicateClasses')
+        def quietLog4j = file('config/log4j2-quiet.xml').absolutePath
+        jvmArgs "-Dlog4j2.configurationFile=${quietLog4j}"
+        jvmArgs "-Dlog4j.configurationFile=${quietLog4j}"
+        jvmArgs '-Dlog4j2.rootLogger.level=error'
     }
 
     // Forward debug-only system properties from Gradle JVM to JavaExec JVM.
@@ -435,6 +440,50 @@ tasks.register('runPatchIrMemcpySmokeHarness', JavaExec) {
     description = 'Run PatchIrMemcpyClampLenSmokeHarness: Patch IR MEMCPY_CLAMP_LEN apply smoke test'
     classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
     mainClass = 'org.awdp.helper.PatchIrMemcpyClampLenSmokeHarness'
+}
+
+tasks.register('runExecRegressionHarness', JavaExec) {
+    group = 'verification'
+    description = 'Run ExecRegressionHarness: branch-state memory isolation and read/store fallback semantics'
+    classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
+    mainClass = 'org.awdp.helper.solver.exec.ExecRegressionHarness'
+}
+
+tasks.register('runCopyGuardRegressionHarness', JavaExec) {
+    group = 'verification'
+    description = 'Run CopyGuardRegressionHarness: copy-like STACK_OVERFLOW guard semantics end-to-end regression'
+    classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
+    mainClass = 'org.awdp.helper.CopyGuardRegressionHarness'
+}
+
+tasks.register('runStrcpyPatchSmokeHarness', JavaExec) {
+    group = 'verification'
+    description = 'Run StrcpyPatchSmokeHarness: strcpy patch pipeline smoke test'
+    classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
+    mainClass = 'org.awdp.helper.StrcpyPatchSmokeHarness'
+}
+
+tasks.register('runMemcpyLenUserControlSmokeHarness', JavaExec) {
+    group = 'verification'
+    description = 'Run MemcpyLenUserControlSmokeHarness: memcpy var-len user-control semantics smoke test'
+    classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
+    mainClass = 'org.awdp.helper.MemcpyLenUserControlSmokeHarness'
+}
+
+tasks.register('functionalCheck') {
+    group = 'verification'
+    description = 'Run full functional regression suite (all auto-runnable harnesses)'
+    dependsOn tasks.named('runExecRegressionHarness')
+    dependsOn tasks.named('runPatchIrRouteSmokeHarness')
+    dependsOn tasks.named('runPatchIrMemcpySmokeHarness')
+    dependsOn tasks.named('runMemcpyLenUserControlSmokeHarness')
+    dependsOn tasks.named('runStrcpyPatchSmokeHarness')
+    dependsOn tasks.named('runCopyGuardRegressionHarness')
+    dependsOn tasks.named('runDanglingSmokeHarness')
+    dependsOn tasks.named('runHeapRegistrySmokeHarness')
+    dependsOn tasks.named('runHeapUnderflowWrapperSmokeHarness')
+    dependsOn tasks.named('runHeapObnWrapperSmokeHarness')
+    dependsOn tasks.named('runAllHeapHolesHarness')
 }
 
 tasks.register('runHeapDebug', JavaExec) {

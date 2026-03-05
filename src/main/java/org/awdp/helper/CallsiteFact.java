@@ -25,6 +25,7 @@ public final class CallsiteFact {
     public final Integer wrapperLenParamIndex;
     public final String wrapperInnerCallee;
     public final boolean wrapperLenNonZeroGuarded;
+    public final LenGuardSemantics wrapperLenGuardSemantics;
 
     public CallsiteFact(Function caller,
                         Address callsite,
@@ -34,7 +35,8 @@ public final class CallsiteFact {
                         Varnode ret,
                         String rawSymbol,
                         ControlFlowContext controlFlow) {
-        this(caller, callsite, kind, canonicalApi, args, ret, rawSymbol, controlFlow, null, null, null, false);
+        this(caller, callsite, kind, canonicalApi, args, ret, rawSymbol, controlFlow,
+                null, null, null, false, LenGuardSemantics.NONE);
     }
 
     public CallsiteFact(Function caller,
@@ -49,6 +51,25 @@ public final class CallsiteFact {
                         Integer wrapperLenParamIndex,
                         String wrapperInnerCallee,
                         boolean wrapperLenNonZeroGuarded) {
+        this(caller, callsite, kind, canonicalApi, args, ret, rawSymbol, controlFlow,
+                wrapperBufParamIndex, wrapperLenParamIndex, wrapperInnerCallee,
+                wrapperLenNonZeroGuarded,
+                wrapperLenNonZeroGuarded ? LenGuardSemantics.EXCLUDES_ZERO : LenGuardSemantics.NONE);
+    }
+
+    public CallsiteFact(Function caller,
+                        Address callsite,
+                        ApiKind kind,
+                        CanonicalApi canonicalApi,
+                        List<Varnode> args,
+                        Varnode ret,
+                        String rawSymbol,
+                        ControlFlowContext controlFlow,
+                        Integer wrapperBufParamIndex,
+                        Integer wrapperLenParamIndex,
+                        String wrapperInnerCallee,
+                        boolean wrapperLenNonZeroGuarded,
+                        LenGuardSemantics wrapperLenGuardSemantics) {
         this.caller = caller;
         this.callsite = callsite;
         this.kind = kind != null ? kind : ApiKind.OTHER;
@@ -61,6 +82,9 @@ public final class CallsiteFact {
         this.wrapperLenParamIndex = wrapperLenParamIndex;
         this.wrapperInnerCallee = wrapperInnerCallee;
         this.wrapperLenNonZeroGuarded = wrapperLenNonZeroGuarded;
+        this.wrapperLenGuardSemantics = wrapperLenGuardSemantics != null
+                ? wrapperLenGuardSemantics
+                : (wrapperLenNonZeroGuarded ? LenGuardSemantics.EXCLUDES_ZERO : LenGuardSemantics.NONE);
     }
 
     @Override
@@ -77,6 +101,7 @@ public final class CallsiteFact {
                 ", wrapperLenParamIndex=" + wrapperLenParamIndex +
                 ", wrapperInnerCallee=" + wrapperInnerCallee +
                 ", wrapperLenNonZeroGuarded=" + wrapperLenNonZeroGuarded +
+                ", wrapperLenGuardSemantics=" + wrapperLenGuardSemantics +
                 ", controlFlow=" + controlFlow +
                 '}';
     }

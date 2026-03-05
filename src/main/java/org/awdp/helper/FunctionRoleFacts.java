@@ -154,6 +154,8 @@ public final class FunctionRoleFacts {
         public final int derefLevel;
         public final boolean lenUserControlled;
         public final String lenControlSource;
+        public final boolean wrapperLenNonZeroGuarded;
+        public final LenGuardSemantics wrapperLenGuardSemantics;
         public final Address callsite;
 
         EditHit(HeapRegistry registry,
@@ -172,6 +174,8 @@ public final class FunctionRoleFacts {
                 int derefLevel,
                 boolean lenUserControlled,
                 String lenControlSource,
+                boolean wrapperLenNonZeroGuarded,
+                LenGuardSemantics wrapperLenGuardSemantics,
                 Address callsite) {
             this.registry = registry;
             this.idxExpr = idxExpr;
@@ -189,6 +193,10 @@ public final class FunctionRoleFacts {
             this.derefLevel = derefLevel;
             this.lenUserControlled = lenUserControlled;
             this.lenControlSource = lenControlSource;
+            this.wrapperLenNonZeroGuarded = wrapperLenNonZeroGuarded;
+            this.wrapperLenGuardSemantics = wrapperLenGuardSemantics != null
+                    ? wrapperLenGuardSemantics
+                    : (wrapperLenNonZeroGuarded ? LenGuardSemantics.EXCLUDES_ZERO : LenGuardSemantics.NONE);
             this.callsite = callsite;
         }
 
@@ -248,6 +256,8 @@ public final class FunctionRoleFacts {
                     ", derefLevel=" + derefLevel +
                     ", lenUserControlled=" + lenUserControlled +
                     ", lenControlSource=" + lenControlSource +
+                    ", wrapperLenNonZeroGuarded=" + wrapperLenNonZeroGuarded +
+                    ", wrapperLenGuardSemantics=" + wrapperLenGuardSemantics +
                     ", callsite=" + callsite +
                     '}';
         }

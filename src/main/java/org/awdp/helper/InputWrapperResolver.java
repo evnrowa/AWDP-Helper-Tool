@@ -11,9 +11,13 @@ import ghidra.program.model.pcode.PcodeOp;
 import ghidra.program.model.pcode.PcodeOpAST;
 import ghidra.program.model.pcode.Varnode;
 
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -30,6 +34,7 @@ final class InputWrapperResolver {
         final Integer bufParamIndex;
         final Integer lenParamIndex;
         final String innerCallee;
+        final LenGuardSemantics lenGuardSemantics;
         final boolean lenNonZeroGuarded;
         final NullWriteKind nullWriteKind;
         final NullWriteSource nullWriteSource;
@@ -40,7 +45,7 @@ final class InputWrapperResolver {
                     Integer bufParamIndex,
                     Integer lenParamIndex,
                     String innerCallee,
-                    boolean lenNonZeroGuarded,
+                    LenGuardSemantics lenGuardSemantics,
                     NullWriteKind nullWriteKind,
                     NullWriteSource nullWriteSource,
                     EvidenceQuality nullWriteQuality,
@@ -49,7 +54,8 @@ final class InputWrapperResolver {
             this.bufParamIndex = bufParamIndex;
             this.lenParamIndex = lenParamIndex;
             this.innerCallee = innerCallee;
-            this.lenNonZeroGuarded = lenNonZeroGuarded;
+            this.lenGuardSemantics = lenGuardSemantics != null ? lenGuardSemantics : LenGuardSemantics.NONE;
+            this.lenNonZeroGuarded = this.lenGuardSemantics == LenGuardSemantics.EXCLUDES_ZERO;
             this.nullWriteKind = nullWriteKind != null ? nullWriteKind : NullWriteKind.NONE;
             this.nullWriteSource = nullWriteSource != null ? nullWriteSource : NullWriteSource.UNKNOWN;
             this.nullWriteQuality = nullWriteQuality != null ? nullWriteQuality : EvidenceQuality.unresolved();
@@ -195,7 +201,9 @@ final class InputWrapperResolver {
                 nwd = inferred.evidence;
             }
         }
-        boolean lenNonZeroGuarded = lenParamIndex != null && hasNonZeroLenGuard(hf, lenParamIndex);
+        LenGuardSemantics lenGuardSemantics = lenParamIndex != null
+                ? analyzeLenGuardSemantics(hf, lenParamIndex, primary)
+                : LenGuardSemantics.NONE;
         if (nwd == null) {
             nwd = detectNullWriteEvidence(hf, bufParamIndex, lenParamIndex);
             if (nwd.kind == NullWriteKind.NONE && lenParamIndex == null) {
@@ -206,7 +214,7 @@ final class InputWrapperResolver {
                 bufParamIndex,
                 lenParamIndex,
                 primaryName,
-                lenNonZeroGuarded,
+                lenGuardSemantics,
                 nwd.kind,
                 nwd.source,
                 nwd.quality,
@@ -1478,62 +1486,216 @@ final class InputWrapperResolver {
         return null;
     }
 
-    boolean hasNonZeroLenGuard(HighFunction hf, Integer lenParamIndex) {
+    private static final class BranchCompare {
+        final PcodeOp compare;
+        final boolean negated;
+
+        private BranchCompare(PcodeOp compare, boolean negated) {
+            this.compare = compare;
+            this.negated = negated;
+        }
+    }
+
+    LenGuardSemantics analyzeLenGuardSemantics(HighFunction hf, Integer lenParamIndex, PcodeOpAST sinkCall) {
         if (hf == null || lenParamIndex == null) {
-            return false;
+            return LenGuardSemantics.NONE;
         }
-        Set<Long> paramStackSlots = findParamStackSlots(hf, lenParamIndex);
-        if (DebugGate.enabled("heap.nonreg")) {
-            DebugGate.logf("heap.nonreg",
-                    "wrapperGuard scan fn=%s lenParam=%s stackSlots=%s",
-                    hf.getFunction() != null ? hf.getFunction().getName() : "<null>",
-                    lenParamIndex,
-                    paramStackSlots);
-        }
+        List<PcodeOpAST> ops = new ArrayList<>();
         Iterator<PcodeOpAST> it = hf.getPcodeOps();
         while (it != null && it.hasNext()) {
             PcodeOpAST op = it.next();
-            if (op == null || op.getNumInputs() < 2) {
+            if (op != null) {
+                ops.add(op);
+            }
+        }
+        if (sinkCall == null) {
+            sinkCall = findFirstInputSourceCall(ops);
+        }
+        int sinkIdx = findOpIndex(ops, sinkCall);
+        if (sinkIdx < 0) {
+            return LenGuardSemantics.NONE;
+        }
+        long sinkCallOff = sinkCall != null && sinkCall.getSeqnum() != null && sinkCall.getSeqnum().getTarget() != null
+                ? sinkCall.getSeqnum().getTarget().getOffset()
+                : Long.MAX_VALUE;
+        Map<Long, Integer> addrToIndex = buildAddressIndexMap(ops);
+        Set<Long> paramStackSlots = findParamStackSlots(hf, lenParamIndex);
+        Map<Long, Integer> stackParamMap = new HashMap<>();
+        for (Long off : paramStackSlots) {
+            if (off != null) {
+                stackParamMap.put(off, lenParamIndex);
+            }
+        }
+        boolean sawExcludesZero = false;
+        boolean sawAllowsZero = false;
+        if (DebugGate.enabled("heap.nonreg")) {
+            DebugGate.logf("heap.nonreg",
+                    "wrapperGuard scan fn=%s lenParam=%s stackSlots=%s sinkIdx=%d sinkCall=%s",
+                    hf.getFunction() != null ? hf.getFunction().getName() : "<null>",
+                    lenParamIndex,
+                    paramStackSlots,
+                    sinkIdx,
+                    sinkCall != null && sinkCall.getSeqnum() != null ? sinkCall.getSeqnum().getTarget() : null);
+        }
+        for (int idx = 0; idx < ops.size(); idx++) {
+            PcodeOpAST op = ops.get(idx);
+            if (op.getOpcode() != PcodeOp.CBRANCH || op.getNumInputs() < 2) {
                 continue;
             }
-            int opc = op.getOpcode();
-            if (opc != PcodeOp.INT_NOTEQUAL && opc != PcodeOp.INT_EQUAL
-                    && opc != PcodeOp.INT_LESS && opc != PcodeOp.INT_SLESS
-                    && opc != PcodeOp.INT_LESSEQUAL && opc != PcodeOp.INT_SLESSEQUAL) {
+            if (op.getSeqnum() == null || op.getSeqnum().getTarget() == null
+                    || op.getSeqnum().getTarget().getOffset() >= sinkCallOff) {
+                if (DebugGate.enabled("heap.nonreg")) {
+                    DebugGate.log("heap.nonreg", "wrapperGuard cbranch skip: after sink call");
+                }
                 continue;
             }
-            Varnode in0 = op.getInput(0);
-            Varnode in1 = op.getInput(1);
-            boolean m0 = matchesLenParam(hf, in0, lenParamIndex, paramStackSlots);
-            boolean m1 = matchesLenParam(hf, in1, lenParamIndex, paramStackSlots);
+            if (DebugGate.enabled("heap.nonreg")) {
+                Varnode cond = op.getInput(1);
+                PcodeOp cdef = cond != null ? cond.getDef() : null;
+                DebugGate.logf("heap.nonreg",
+                        "wrapperGuard cbranch fn=%s callsite=%s target=%s cond=%s condDef=%s",
+                        hf.getFunction() != null ? hf.getFunction().getName() : "<null>",
+                        op.getSeqnum() != null ? op.getSeqnum().getTarget() : null,
+                        op.getInput(0),
+                        cond,
+                        cdef != null ? cdef.getMnemonic() : null);
+            }
+            BranchCompare bc = extractBranchCompare(op.getInput(1), 6);
+            if (bc == null || bc.compare == null) {
+                if (DebugGate.enabled("heap.nonreg")) {
+                    DebugGate.log("heap.nonreg", "wrapperGuard cbranch skip: no comparable condition");
+                }
+                continue;
+            }
+            Varnode ci0 = bc.compare.getNumInputs() > 0 ? bc.compare.getInput(0) : null;
+            Varnode ci1 = bc.compare.getNumInputs() > 1 ? bc.compare.getInput(1) : null;
+            boolean m0 = matchesLenParam(hf, ci0, lenParamIndex, paramStackSlots);
+            boolean m1 = matchesLenParam(hf, ci1, lenParamIndex, paramStackSlots);
             if (!m0 && !m1) {
                 continue;
             }
-            Varnode other = m0 ? in1 : in0;
-            other = VarnodeFlowUtil.unwrapTransparent(other, 2);
-            if (other != null && other.isConstant()) {
-                long c = other.getOffset();
-                if (c == 0 || c == 1) {
-                    if (DebugGate.enabled("heap.nonreg")) {
-                        DebugGate.logf("heap.nonreg",
-                                "wrapperGuard matched fn=%s opc=%s const=%d",
-                                hf.getFunction() != null ? hf.getFunction().getName() : "<null>",
-                                op.getMnemonic(),
-                                c);
-                    }
-                    return true;
-                }
-            }
             if (DebugGate.enabled("heap.nonreg")) {
                 DebugGate.logf("heap.nonreg",
-                        "wrapperGuard near-miss fn=%s opc=%s in0=%s in1=%s",
-                        hf.getFunction() != null ? hf.getFunction().getName() : "<null>",
-                        op.getMnemonic(),
-                        String.valueOf(in0),
-                        String.valueOf(in1));
+                        "wrapperGuard cmpDetail opc=%s in0=%s in1=%s m0=%s m1=%s",
+                        bc.compare.getMnemonic(),
+                        ci0,
+                        ci1,
+                        m0,
+                        m1);
+            }
+            int cmpOpc = bc.compare.getOpcode();
+            if (!isRelationalCompare(cmpOpc) || bc.compare.getNumInputs() < 2) {
+                continue;
+            }
+            Long lhsAtZero = evalAtLenZero(hf, bc.compare.getInput(0), lenParamIndex, stackParamMap);
+            Long rhsAtZero = evalAtLenZero(hf, bc.compare.getInput(1), lenParamIndex, stackParamMap);
+            if (lhsAtZero == null || rhsAtZero == null) {
+                if (DebugGate.enabled("heap.nonreg")) {
+                    DebugGate.logf("heap.nonreg",
+                            "wrapperGuard cbranch skip: evalAtZero lhs=%s rhs=%s",
+                            lhsAtZero,
+                            rhsAtZero);
+                }
+                continue;
+            }
+            boolean condZero = evalCompare(cmpOpc, lhsAtZero, rhsAtZero);
+            if (bc.negated) {
+                condZero = !condZero;
+            }
+            int trueSucc = resolveBranchTargetIndex(ops, addrToIndex, op);
+            int falseSucc = idx + 1 < ops.size() ? idx + 1 : -1;
+            boolean sinkOnTrue = reachesSink(ops, addrToIndex, trueSucc, sinkIdx, 96);
+            boolean sinkOnFalse = reachesSink(ops, addrToIndex, falseSucc, sinkIdx, 96);
+            if (!sinkOnTrue && !sinkOnFalse) {
+                Boolean sinkWhenCondTrue = inferSinkOnTrueByOperandPosition(m0, m1);
+                if (sinkWhenCondTrue == null) {
+                    sinkWhenCondTrue = inferSinkOnTrueByOffset(op, sinkCallOff);
+                }
+                if (sinkWhenCondTrue != null) {
+                    sinkOnTrue = sinkWhenCondTrue;
+                    sinkOnFalse = !sinkWhenCondTrue;
+                    if (DebugGate.enabled("heap.nonreg")) {
+                        DebugGate.logf("heap.nonreg",
+                                "wrapperGuard cbranch fallback: sinkOnTrue=%s sinkOnFalse=%s",
+                                sinkOnTrue,
+                                sinkOnFalse);
+                    }
+                }
+            }
+            if (sinkOnTrue == sinkOnFalse) {
+                if (DebugGate.enabled("heap.nonreg")) {
+                    DebugGate.logf("heap.nonreg",
+                            "wrapperGuard cbranch skip: ambiguous reachability true=%s false=%s",
+                            sinkOnTrue,
+                            sinkOnFalse);
+                }
+                continue;
+            }
+            boolean zeroSurvives = condZero ? sinkOnTrue : sinkOnFalse;
+            if (!zeroSurvives) {
+                sawExcludesZero = true;
+                if (DebugGate.enabled("heap.nonreg")) {
+                    DebugGate.logf("heap.nonreg",
+                            "wrapperGuard semantic fn=%s type=EXCLUDES_ZERO cmp=%s lhs0=%d rhs0=%d neg=%s sinkOnTrue=%s sinkOnFalse=%s",
+                            hf.getFunction() != null ? hf.getFunction().getName() : "<null>",
+                            bc.compare.getMnemonic(),
+                            lhsAtZero,
+                            rhsAtZero,
+                            bc.negated,
+                            sinkOnTrue,
+                            sinkOnFalse);
+                }
+            } else {
+                sawAllowsZero = true;
+                if (DebugGate.enabled("heap.nonreg")) {
+                    DebugGate.logf("heap.nonreg",
+                            "wrapperGuard semantic fn=%s type=ALLOWS_ZERO cmp=%s lhs0=%d rhs0=%d neg=%s sinkOnTrue=%s sinkOnFalse=%s",
+                            hf.getFunction() != null ? hf.getFunction().getName() : "<null>",
+                            bc.compare.getMnemonic(),
+                            lhsAtZero,
+                            rhsAtZero,
+                            bc.negated,
+                            sinkOnTrue,
+                            sinkOnFalse);
+                }
             }
         }
-        return false;
+        if (sawAllowsZero) {
+            return LenGuardSemantics.ALLOWS_ZERO;
+        }
+        if (sawExcludesZero) {
+            return LenGuardSemantics.EXCLUDES_ZERO;
+        }
+        return LenGuardSemantics.NONE;
+    }
+
+    private static Boolean inferSinkOnTrueByOperandPosition(boolean lenOnLeft, boolean lenOnRight) {
+        if (lenOnLeft == lenOnRight) {
+            return null;
+        }
+        // Compiler-normalized compare patterns around wrapper guards:
+        // - len on lhs:   (len < k) is commonly reject-condition -> sink on false.
+        // - len on rhs:   (k < len) is commonly sink-condition   -> sink on true.
+        return lenOnRight;
+    }
+
+    private static Boolean inferSinkOnTrueByOffset(PcodeOpAST cbranch, long sinkOff) {
+        if (cbranch == null || sinkOff == Long.MAX_VALUE || cbranch.getNumInputs() < 1
+                || cbranch.getSeqnum() == null || cbranch.getSeqnum().getTarget() == null) {
+            return null;
+        }
+        Varnode dest = cbranch.getInput(0);
+        if (dest == null || dest.getAddress() == null) {
+            return null;
+        }
+        long destOff = dest.getAddress().getOffset();
+        // Align with GuardAnalyzer heuristic: forward branch target usually models the
+        // "condition-true goes into guarded body" layout around sink callsites.
+        return destOff > sinkOff;
+    }
+
+    boolean hasNonZeroLenGuard(HighFunction hf, Integer lenParamIndex) {
+        return analyzeLenGuardSemantics(hf, lenParamIndex, null) == LenGuardSemantics.EXCLUDES_ZERO;
     }
 
     boolean hasNonZeroLenGuard(Function function, Integer lenParamIndex) {
@@ -1544,7 +1706,206 @@ final class InputWrapperResolver {
         if (hf == null) {
             return false;
         }
-        return hasNonZeroLenGuard(hf, lenParamIndex);
+        return analyzeLenGuardSemantics(hf, lenParamIndex, null) == LenGuardSemantics.EXCLUDES_ZERO;
+    }
+
+    private BranchCompare extractBranchCompare(Varnode cond, int depth) {
+        if (cond == null || depth < 0) {
+            return null;
+        }
+        Varnode cur = VarnodeFlowUtil.unwrapTransparent(cond, 2);
+        if (cur == null) {
+            return null;
+        }
+        PcodeOp def = cur.getDef();
+        if (def == null) {
+            return null;
+        }
+        int opc = def.getOpcode();
+        if (isRelationalCompare(opc)) {
+            return new BranchCompare(def, false);
+        }
+        if (opc == PcodeOp.BOOL_NEGATE && def.getNumInputs() >= 1) {
+            BranchCompare inner = extractBranchCompare(def.getInput(0), depth - 1);
+            if (inner == null || inner.compare == null) {
+                return null;
+            }
+            return new BranchCompare(inner.compare, !inner.negated);
+        }
+        if ((opc == PcodeOp.COPY || opc == PcodeOp.CAST || opc == PcodeOp.INT_ZEXT
+                || opc == PcodeOp.INT_SEXT || opc == PcodeOp.SUBPIECE) && def.getNumInputs() >= 1) {
+            return extractBranchCompare(def.getInput(def.getNumInputs() - 1), depth - 1);
+        }
+        return null;
+    }
+
+    private static boolean isRelationalCompare(int opcode) {
+        return opcode == PcodeOp.INT_NOTEQUAL
+                || opcode == PcodeOp.INT_EQUAL
+                || opcode == PcodeOp.INT_LESS
+                || opcode == PcodeOp.INT_SLESS
+                || opcode == PcodeOp.INT_LESSEQUAL
+                || opcode == PcodeOp.INT_SLESSEQUAL;
+    }
+
+    private Long evalAtLenZero(HighFunction hf,
+                               Varnode expr,
+                               int lenParamIndex,
+                               Map<Long, Integer> stackParamMap) {
+        if (expr == null) {
+            return null;
+        }
+        Varnode uv = VarnodeFlowUtil.unwrapTransparent(expr, 2);
+        Long c = constSigned(uv);
+        if (c != null) {
+            return c;
+        }
+        return constOffsetFromLen(hf, expr, lenParamIndex, 4, stackParamMap);
+    }
+
+    private static boolean evalCompare(int opcode, long lhs, long rhs) {
+        return switch (opcode) {
+            case PcodeOp.INT_NOTEQUAL -> lhs != rhs;
+            case PcodeOp.INT_EQUAL -> lhs == rhs;
+            case PcodeOp.INT_SLESS -> lhs < rhs;
+            case PcodeOp.INT_SLESSEQUAL -> lhs <= rhs;
+            case PcodeOp.INT_LESS -> Long.compareUnsigned(lhs, rhs) < 0;
+            case PcodeOp.INT_LESSEQUAL -> Long.compareUnsigned(lhs, rhs) <= 0;
+            default -> false;
+        };
+    }
+
+    private PcodeOpAST findFirstInputSourceCall(List<PcodeOpAST> ops) {
+        if (ops == null || ops.isEmpty()) {
+            return null;
+        }
+        for (PcodeOpAST op : ops) {
+            if (op == null || op.getOpcode() != PcodeOp.CALL) {
+                continue;
+            }
+            String callee = CallsiteClassifier.resolveRawCalleeName(program, op);
+            if (callee != null && InputSourceUtil.isInputSourceCallName(callee)) {
+                return op;
+            }
+        }
+        return null;
+    }
+
+    private static int findOpIndex(List<PcodeOpAST> ops, PcodeOpAST target) {
+        if (ops == null || ops.isEmpty() || target == null) {
+            return -1;
+        }
+        for (int i = 0; i < ops.size(); i++) {
+            if (ops.get(i) == target) {
+                return i;
+            }
+        }
+        long targetOff = target.getSeqnum() != null && target.getSeqnum().getTarget() != null
+                ? target.getSeqnum().getTarget().getOffset()
+                : Long.MIN_VALUE;
+        if (targetOff == Long.MIN_VALUE) {
+            return -1;
+        }
+        for (int i = 0; i < ops.size(); i++) {
+            PcodeOpAST op = ops.get(i);
+            if (op == null || op.getSeqnum() == null || op.getSeqnum().getTarget() == null) {
+                continue;
+            }
+            if (op.getSeqnum().getTarget().getOffset() == targetOff) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static Map<Long, Integer> buildAddressIndexMap(List<PcodeOpAST> ops) {
+        Map<Long, Integer> out = new HashMap<>();
+        if (ops == null || ops.isEmpty()) {
+            return out;
+        }
+        for (int i = 0; i < ops.size(); i++) {
+            PcodeOpAST op = ops.get(i);
+            if (op == null || op.getSeqnum() == null || op.getSeqnum().getTarget() == null) {
+                continue;
+            }
+            long off = op.getSeqnum().getTarget().getOffset();
+            out.putIfAbsent(off, i);
+        }
+        return out;
+    }
+
+    private static int resolveBranchTargetIndex(List<PcodeOpAST> ops, Map<Long, Integer> addrToIndex, PcodeOpAST op) {
+        if (ops == null || addrToIndex == null || op == null || op.getNumInputs() < 1) {
+            return -1;
+        }
+        Varnode target = op.getInput(0);
+        if (target == null || target.getAddress() == null) {
+            return -1;
+        }
+        Integer idx = addrToIndex.get(target.getAddress().getOffset());
+        return idx != null ? idx : -1;
+    }
+
+    private static boolean reachesSink(List<PcodeOpAST> ops,
+                                       Map<Long, Integer> addrToIndex,
+                                       int startIdx,
+                                       int sinkIdx,
+                                       int maxSteps) {
+        if (ops == null || ops.isEmpty() || addrToIndex == null || sinkIdx < 0 || sinkIdx >= ops.size()) {
+            return false;
+        }
+        if (startIdx < 0 || startIdx >= ops.size()) {
+            return false;
+        }
+        boolean[] seen = new boolean[ops.size()];
+        Deque<Integer> q = new ArrayDeque<>();
+        q.add(startIdx);
+        seen[startIdx] = true;
+        int steps = 0;
+        while (!q.isEmpty() && steps++ < maxSteps) {
+            int cur = q.removeFirst();
+            if (cur == sinkIdx) {
+                return true;
+            }
+            for (int nxt : successors(ops, addrToIndex, cur)) {
+                if (nxt < 0 || nxt >= ops.size() || seen[nxt]) {
+                    continue;
+                }
+                seen[nxt] = true;
+                q.addLast(nxt);
+            }
+        }
+        return false;
+    }
+
+    private static int[] successors(List<PcodeOpAST> ops, Map<Long, Integer> addrToIndex, int idx) {
+        if (ops == null || addrToIndex == null || idx < 0 || idx >= ops.size()) {
+            return new int[0];
+        }
+        PcodeOpAST op = ops.get(idx);
+        if (op == null) {
+            return new int[0];
+        }
+        int opc = op.getOpcode();
+        int fallthrough = idx + 1 < ops.size() ? idx + 1 : -1;
+        if (opc == PcodeOp.RETURN || opc == PcodeOp.BRANCHIND) {
+            return new int[0];
+        }
+        if (opc == PcodeOp.BRANCH) {
+            int t = resolveBranchTargetIndex(ops, addrToIndex, op);
+            return t >= 0 ? new int[]{t} : new int[0];
+        }
+        if (opc == PcodeOp.CBRANCH) {
+            int t = resolveBranchTargetIndex(ops, addrToIndex, op);
+            if (t >= 0 && fallthrough >= 0) {
+                return new int[]{t, fallthrough};
+            }
+            if (t >= 0) {
+                return new int[]{t};
+            }
+            return fallthrough >= 0 ? new int[]{fallthrough} : new int[0];
+        }
+        return fallthrough >= 0 ? new int[]{fallthrough} : new int[0];
     }
 
     private Set<Long> findParamStackSlots(HighFunction hf, Integer lenParamIndex) {

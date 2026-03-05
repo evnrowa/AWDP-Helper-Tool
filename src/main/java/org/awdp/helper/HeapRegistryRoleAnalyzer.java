@@ -57,12 +57,14 @@ public final class HeapRegistryRoleAnalyzer {
 	private final List<HeapRegistry> registries;
 	private final CallsiteClassifier classifier;
 	private final InputWrapperResolver inputWrapperResolver;
+	private final ParamUserControlUtil paramUserControlUtil;
 
 	public HeapRegistryRoleAnalyzer(Program program, List<HeapRegistry> registries) {
 		this.program = program;
 		this.registries = registries != null ? registries : List.of();
 		this.classifier = new CallsiteClassifier(program);
 		this.inputWrapperResolver = program != null ? new InputWrapperResolver(program) : null;
+		this.paramUserControlUtil = program != null ? new ParamUserControlUtil(program, this.inputWrapperResolver) : null;
 	}
 
 	public Result analyzeAll() {
@@ -105,6 +107,9 @@ public final class HeapRegistryRoleAnalyzer {
 		} finally {
 			if (decomp != null) {
 				decomp.dispose();
+			}
+			if (paramUserControlUtil != null) {
+				paramUserControlUtil.close();
 			}
 		}
 
@@ -219,7 +224,7 @@ public final class HeapRegistryRoleAnalyzer {
 					InputTaintResult lenInput = idxInput != null ? idxInput.trace(lenExpr, 2) : null;
 					InputTaintResult sizeInput = idxInput != null ? idxInput.trace(sizeExpr, 2) : null;
 					boolean sizeGuard = hasNonZeroSizeGuard(hf, sizeExpr);
-					if (cs.wrapperLenNonZeroGuarded) {
+					if (cs.wrapperLenGuardSemantics == LenGuardSemantics.EXCLUDES_ZERO) {
 						sizeGuard = true;
 					} else if (!sizeGuard && inputWrapperResolver != null) {
 						Function targetFn = resolveTargetFunction(program, cs);
@@ -335,7 +340,7 @@ public final class HeapRegistryRoleAnalyzer {
 					continue;
 				}
 				storesParsedRegistry++;
-				IndexOrigin idxOrigin = analyzeIdxOrigin(fn, hf, acc.idxExpr, 2, idxInput);
+				IndexOrigin idxOrigin = analyzeIdxOrigin(fn, hf, acc.idxExpr, 2, idxInput, paramUserControlUtil);
 				IndexTransform idxTransform = VarnodeFlowUtil.analyzeIndexTransform(acc.idxExpr, 2);
 				EvidenceQuality eq = EvidenceQuality.strong();
 				InputTaintResult sizeInput = idxInput != null ? idxInput.trace(sizeExpr, 2) : null;
@@ -368,14 +373,14 @@ public final class HeapRegistryRoleAnalyzer {
 						debugExplainDerefMiss(fn, cs, wa.dst, registries);
 					}
 					if (m != null) {
-						IndexOrigin idxOrigin = analyzeIdxOrigin(fn, hf, m.idxExpr, 2, idxInput);
+						IndexOrigin idxOrigin = analyzeIdxOrigin(fn, hf, m.idxExpr, 2, idxInput, paramUserControlUtil);
 						IndexTransform idxTransform = VarnodeFlowUtil.analyzeIndexTransform(m.idxExpr, 2);
 						InputTaintResult lenInput = idxInput != null ? idxInput.trace(wa.len, 2) : null;
 						boolean lenUser = lenInput != null && lenInput.userControlled;
 						String lenSource = lenInput != null ? lenInput.source : null;
 						out.add(new FunctionRoleFacts.EditHit(m.registry, m.idxExpr, idxOrigin, idxTransform, cs.controlFlow, m.quality,
 								wa.dst, wa.len, rw.api, rw.nullWriteKind, rw.nullWriteSource, rw.nullWriteProof, rw.nullWriteQuality,
-								m.derefLevel, lenUser, lenSource, cs.callsite));
+								m.derefLevel, lenUser, lenSource, cs.wrapperLenNonZeroGuarded, cs.wrapperLenGuardSemantics, cs.callsite));
 					}
 				}
 			}
@@ -387,7 +392,7 @@ public final class HeapRegistryRoleAnalyzer {
 					}
 					DerefMatch m = DerefMatch.match(program, fn, src, registries, 2, 2);
 					if (m != null) {
-						IndexOrigin idxOrigin = analyzeIdxOrigin(fn, hf, m.idxExpr, 2, idxInput);
+						IndexOrigin idxOrigin = analyzeIdxOrigin(fn, hf, m.idxExpr, 2, idxInput, paramUserControlUtil);
 						IndexTransform idxTransform = VarnodeFlowUtil.analyzeIndexTransform(m.idxExpr, 2);
 						Varnode len = OutputArgs.length(cs);
 						out.add(new FunctionRoleFacts.ShowHit(m.registry, m.idxExpr, idxOrigin, idxTransform, cs.controlFlow, m.quality,
@@ -402,7 +407,7 @@ public final class HeapRegistryRoleAnalyzer {
 				if (p != null) {
 					DerefMatch m = DerefMatch.match(program, fn, p, registries, 2, 2);
 					if (m != null) {
-						IndexOrigin idxOrigin = analyzeIdxOrigin(fn, hf, m.idxExpr, 2, idxInput);
+						IndexOrigin idxOrigin = analyzeIdxOrigin(fn, hf, m.idxExpr, 2, idxInput, paramUserControlUtil);
 						IndexTransform idxTransform = VarnodeFlowUtil.analyzeIndexTransform(m.idxExpr, 2);
 						out.add(new FunctionRoleFacts.DeleteHit(m.registry, m.idxExpr, idxOrigin, idxTransform, cs.controlFlow, m.quality, p, cs.callsite));
 					}
@@ -413,11 +418,21 @@ public final class HeapRegistryRoleAnalyzer {
 		return out;
 	}
 
-	private static IndexOrigin analyzeIdxOrigin(Function fn, HighFunction hf, Varnode idxExpr, int maxDepth, IdxInputTracker tracker) {
+	private static IndexOrigin analyzeIdxOrigin(Function fn,
+	                                           HighFunction hf,
+	                                           Varnode idxExpr,
+	                                           int maxDepth,
+	                                           IdxInputTracker tracker,
+	                                           ParamUserControlUtil paramUserControlUtil) {
 		IndexOrigin base = VarnodeFlowUtil.analyzeIndexOrigin(idxExpr, maxDepth);
 		InputTaintResult input = tracker != null ? tracker.trace(idxExpr, maxDepth) : null;
 		if (input != null && input.userControlled) {
 			return base.withInput(input.source);
+		}
+		if (base != null && base.fromParameter && !base.fromInput && base.paramIndex != null &&
+				paramUserControlUtil != null && fn != null &&
+				paramUserControlUtil.isUserControlled(fn, base.paramIndex)) {
+			return base.withInput("param_callchain_input");
 		}
 		return base;
 	}

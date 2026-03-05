@@ -36,7 +36,7 @@ final class ExecState {
     }
 
     ExecState copy() {
-        ExecState next = new ExecState(this.memory, this.remainingInput);
+        ExecState next = new ExecState(this.memory.copy(), this.remainingInput);
         next.vars.putAll(this.vars);
         next.paramValues.putAll(this.paramValues);
         next.stackMem.putAll(this.stackMem);

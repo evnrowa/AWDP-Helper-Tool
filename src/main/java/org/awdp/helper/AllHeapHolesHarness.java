@@ -10,10 +10,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * Minimal (no JUnit) harness for validating heap findings end-to-end.
@@ -34,36 +36,82 @@ public final class AllHeapHolesHarness {
     private int passCount = 0;
     private int failCount = 0;
 
-    private enum ExpectMode {
-        EXPECT_TYPE_SEVERITY,
-        NO_HIGH_MED
-    }
-
-    private static final class Expectation {
-        final ExpectMode mode;
+    private static final class MustRule {
         final FindingType type;
         final Severity severity;
+        final int minCount;
+        final int maxCount;
 
-        private Expectation(ExpectMode mode, FindingType type, Severity severity) {
-            this.mode = mode;
-            this.type = type;
-            this.severity = severity;
-        }
-
-        static Expectation expect(FindingType type, Severity severity) {
-            return new Expectation(ExpectMode.EXPECT_TYPE_SEVERITY, Objects.requireNonNull(type), Objects.requireNonNull(severity));
-        }
-
-        static Expectation noHighMed() {
-            return new Expectation(ExpectMode.NO_HIGH_MED, null, null);
+        MustRule(FindingType type, Severity severity, int minCount, int maxCount) {
+            this.type = Objects.requireNonNull(type);
+            this.severity = Objects.requireNonNull(severity);
+            this.minCount = minCount;
+            this.maxCount = maxCount;
         }
 
         @Override
         public String toString() {
-            if (mode == ExpectMode.NO_HIGH_MED) {
-                return "NO_HIGH_MED";
+            String range = minCount == maxCount ? String.valueOf(minCount) : (minCount + ".." + maxCount);
+            return type + ":" + severity + ":" + range;
+        }
+    }
+
+    private static final class ForbidRule {
+        final FindingType type;
+        final Severity severity; // optional
+
+        ForbidRule(FindingType type, Severity severity) {
+            this.type = Objects.requireNonNull(type);
+            this.severity = severity;
+        }
+
+        boolean matches(Finding f) {
+            if (f == null || f.type != type) {
+                return false;
             }
-            return "EXPECT(" + type + "," + severity + ")";
+            return severity == null || f.severity == severity;
+        }
+
+        @Override
+        public String toString() {
+            return severity == null ? type.name() : (type + ":" + severity);
+        }
+    }
+
+    private static final class Expectation {
+        final boolean noHighMed;
+        final List<MustRule> mustRules;
+        final List<ForbidRule> forbidRules;
+
+        private Expectation(boolean noHighMed, List<MustRule> mustRules, List<ForbidRule> forbidRules) {
+            this.noHighMed = noHighMed;
+            this.mustRules = mustRules != null ? List.copyOf(mustRules) : List.of();
+            this.forbidRules = forbidRules != null ? List.copyOf(forbidRules) : List.of();
+        }
+
+        static Expectation of(boolean noHighMed, List<MustRule> mustRules, List<ForbidRule> forbidRules) {
+            return new Expectation(noHighMed, mustRules, forbidRules);
+        }
+
+        @Override
+        public String toString() {
+            StringBuilder sb = new StringBuilder();
+            if (noHighMed) {
+                sb.append("NO_HIGH_MED");
+            }
+            if (!mustRules.isEmpty()) {
+                if (sb.length() > 0) {
+                    sb.append(" ");
+                }
+                sb.append("MUST=").append(mustRules);
+            }
+            if (!forbidRules.isEmpty()) {
+                if (sb.length() > 0) {
+                    sb.append(" ");
+                }
+                sb.append("FORBID=").append(forbidRules);
+            }
+            return sb.length() > 0 ? sb.toString() : "<EMPTY_RULE>";
         }
     }
 
@@ -103,7 +151,9 @@ public final class AllHeapHolesHarness {
             Path outRoot = Paths.get("build", "tmp", "all_heap_holes_bin");
             Files.createDirectories(outRoot);
 
-            Map<String, Expectation> expectations = buildExpectations();
+            Path manifestPath = samplesRoot.resolve("expectations.manifest");
+            Map<String, Expectation> expectations = parseManifest(manifestPath);
+            h.validateExpectationCoverage(samplesRoot, samples, expectations);
 
             for (Path cFile : samples) {
                 String relKey = samplesRoot.relativize(cFile).toString().replace('\\', '/');
@@ -133,24 +183,188 @@ public final class AllHeapHolesHarness {
         System.exit(h.failCount > 0 ? 1 : 0);
     }
 
-    private static Map<String, Expectation> buildExpectations() {
-        Map<String, Expectation> m = new HashMap<>();
+    private static Map<String, Expectation> parseManifest(Path manifestPath) throws Exception {
+        if (manifestPath == null || !Files.isRegularFile(manifestPath)) {
+            throw new IllegalStateException("Missing manifest: " + (manifestPath != null ? manifestPath.toAbsolutePath() : "<null>"));
+        }
+        Map<String, Expectation> out = new LinkedHashMap<>();
+        List<String> lines = Files.readAllLines(manifestPath);
+        for (int i = 0; i < lines.size(); i++) {
+            String raw = lines.get(i);
+            String line = stripComment(raw).trim();
+            if (line.isEmpty()) {
+                continue;
+            }
+            int lineno = i + 1;
+            String[] parts = line.split("\\|");
+            if (parts.length < 1) {
+                throw new IllegalArgumentException("manifest parse error @" + lineno + ": empty line");
+            }
+            String sample = normalizeSampleKey(parts[0]);
+            if (sample.isEmpty()) {
+                throw new IllegalArgumentException("manifest parse error @" + lineno + ": missing sample key");
+            }
+            if (out.containsKey(sample)) {
+                throw new IllegalArgumentException("manifest parse error @" + lineno + ": duplicate sample key: " + sample);
+            }
+            boolean noHm = false;
+            List<MustRule> mustRules = new ArrayList<>();
+            List<ForbidRule> forbidRules = new ArrayList<>();
+            for (int p = 1; p < parts.length; p++) {
+                String directive = parts[p].trim();
+                if (directive.isEmpty()) {
+                    continue;
+                }
+                int eq = directive.indexOf('=');
+                if (eq <= 0 || eq >= directive.length() - 1) {
+                    throw new IllegalArgumentException("manifest parse error @" + lineno + ": invalid directive: " + directive);
+                }
+                String key = directive.substring(0, eq).trim().toLowerCase();
+                String value = directive.substring(eq + 1).trim();
+                switch (key) {
+                    case "no_hm" -> noHm = parseBooleanValue(value, lineno, key);
+                    case "must" -> mustRules.addAll(parseMustRules(value, lineno));
+                    case "forbid" -> forbidRules.addAll(parseForbidRules(value, lineno));
+                    default -> throw new IllegalArgumentException("manifest parse error @" + lineno + ": unknown directive key: " + key);
+                }
+            }
+            if (!noHm && mustRules.isEmpty() && forbidRules.isEmpty()) {
+                throw new IllegalArgumentException("manifest parse error @" + lineno + ": empty expectation for " + sample);
+            }
+            out.put(sample, Expectation.of(noHm, mustRules, forbidRules));
+        }
+        return out;
+    }
 
-        // descriptor/
-        m.put("descriptor/idx_negative.c", Expectation.expect(FindingType.IDX_NEGATIVE_BYPASS, Severity.HIGH));
-        m.put("descriptor/oob_write_no_clamp.c", Expectation.expect(FindingType.OOB_WRITE_POSSIBLE, Severity.HIGH));
-        m.put("descriptor/implicit_guard_ok.c", Expectation.noHighMed());
-        m.put("descriptor/size_field_mismatch.c", Expectation.expect(FindingType.SIZE_FIELD_MISMATCH, Severity.MED));
-        m.put("descriptor/uaf_no_used_guard.c", Expectation.expect(FindingType.UAF_POSSIBLE, Severity.HIGH));
-        m.put("descriptor/double_free.c", Expectation.expect(FindingType.DOUBLE_FREE_POSSIBLE, Severity.HIGH));
+    private void validateExpectationCoverage(Path samplesRoot, List<Path> samples, Map<String, Expectation> expectations) {
+        Set<String> sampleKeys = new HashSet<>();
+        if (samples != null) {
+            for (Path sample : samples) {
+                if (sample == null) {
+                    continue;
+                }
+                String relKey = samplesRoot.relativize(sample).toString().replace('\\', '/');
+                sampleKeys.add(relKey);
+                if (!expectations.containsKey(relKey)) {
+                    throw new IllegalStateException("Manifest missing sample expectation: " + relKey);
+                }
+            }
+        }
+        for (String k : expectations.keySet()) {
+            if (!sampleKeys.contains(k)) {
+                throw new IllegalStateException("Manifest has stale expectation (sample not found): " + k);
+            }
+        }
+    }
 
-        // ptr_array/
-        m.put("ptr_array/idx_negative.c", Expectation.expect(FindingType.IDX_NEGATIVE_BYPASS, Severity.HIGH));
-        m.put("ptr_array/idx_truncation.c", Expectation.expect(FindingType.IDX_OVERFLOW_OR_TRUNCATION, Severity.HIGH));
-        m.put("ptr_array/ptr_gate_only_ok.c", Expectation.noHighMed());
-        m.put("ptr_array/ptr_gate_missing.c", Expectation.expect(FindingType.UAF_POSSIBLE, Severity.HIGH));
+    private static String stripComment(String s) {
+        if (s == null) {
+            return "";
+        }
+        int hash = s.indexOf('#');
+        if (hash >= 0) {
+            return s.substring(0, hash);
+        }
+        return s;
+    }
 
-        return m;
+    private static String normalizeSampleKey(String s) {
+        if (s == null) {
+            return "";
+        }
+        return s.trim().replace('\\', '/');
+    }
+
+    private static boolean parseBooleanValue(String raw, int lineno, String key) {
+        String v = raw != null ? raw.trim().toLowerCase() : "";
+        if ("true".equals(v)) {
+            return true;
+        }
+        if ("false".equals(v)) {
+            return false;
+        }
+        throw new IllegalArgumentException("manifest parse error @" + lineno + ": invalid boolean for " + key + ": " + raw);
+    }
+
+    private static List<MustRule> parseMustRules(String raw, int lineno) {
+        if (raw == null || raw.isBlank()) {
+            return List.of();
+        }
+        List<MustRule> out = new ArrayList<>();
+        for (String token : raw.split(",")) {
+            String t = token.trim();
+            if (t.isEmpty()) {
+                continue;
+            }
+            String[] p = t.split(":");
+            if (p.length < 2 || p.length > 4) {
+                throw new IllegalArgumentException("manifest parse error @" + lineno + ": invalid must token: " + t);
+            }
+            FindingType type = parseFindingType(p[0], lineno, "must");
+            Severity sev = parseSeverity(p[1], lineno, "must");
+            int min = 1;
+            int max = Integer.MAX_VALUE;
+            if (p.length >= 3) {
+                min = parsePositiveInt(p[2], lineno, "must.min");
+            }
+            if (p.length >= 4) {
+                max = parsePositiveInt(p[3], lineno, "must.max");
+            }
+            if (min > max) {
+                throw new IllegalArgumentException("manifest parse error @" + lineno + ": must min > max: " + t);
+            }
+            out.add(new MustRule(type, sev, min, max));
+        }
+        return out;
+    }
+
+    private static List<ForbidRule> parseForbidRules(String raw, int lineno) {
+        if (raw == null || raw.isBlank()) {
+            return List.of();
+        }
+        List<ForbidRule> out = new ArrayList<>();
+        for (String token : raw.split(",")) {
+            String t = token.trim();
+            if (t.isEmpty()) {
+                continue;
+            }
+            String[] p = t.split(":");
+            if (p.length < 1 || p.length > 2) {
+                throw new IllegalArgumentException("manifest parse error @" + lineno + ": invalid forbid token: " + t);
+            }
+            FindingType type = parseFindingType(p[0], lineno, "forbid");
+            Severity sev = p.length == 2 ? parseSeverity(p[1], lineno, "forbid") : null;
+            out.add(new ForbidRule(type, sev));
+        }
+        return out;
+    }
+
+    private static FindingType parseFindingType(String raw, int lineno, String where) {
+        try {
+            return FindingType.valueOf(raw.trim());
+        } catch (Exception ex) {
+            throw new IllegalArgumentException("manifest parse error @" + lineno + ": invalid FindingType in " + where + ": " + raw);
+        }
+    }
+
+    private static Severity parseSeverity(String raw, int lineno, String where) {
+        try {
+            return Severity.valueOf(raw.trim());
+        } catch (Exception ex) {
+            throw new IllegalArgumentException("manifest parse error @" + lineno + ": invalid Severity in " + where + ": " + raw);
+        }
+    }
+
+    private static int parsePositiveInt(String raw, int lineno, String where) {
+        try {
+            int v = Integer.parseInt(raw.trim());
+            if (v < 0) {
+                throw new IllegalArgumentException("manifest parse error @" + lineno + ": " + where + " must be >=0: " + raw);
+            }
+            return v;
+        } catch (NumberFormatException ex) {
+            throw new IllegalArgumentException("manifest parse error @" + lineno + ": invalid int in " + where + ": " + raw);
+        }
     }
 
     private void caseOne(Path samplesRoot, Path outRoot, Path cFile, String relKey, Expectation expectation) {
@@ -171,15 +385,24 @@ public final class AllHeapHolesHarness {
                         ? ar.ctx.getHeapFindings()
                         : List.of();
 
-                if (expectation.mode == ExpectMode.NO_HIGH_MED) {
-                    boolean hasHM = findings.stream().anyMatch(f -> f != null && (f.severity == Severity.HIGH || f.severity == Severity.MED));
-                    if (hasHM) {
+                if (expectation.noHighMed) {
+                    boolean hasHm = findings.stream().anyMatch(f -> f != null && (f.severity == Severity.HIGH || f.severity == Severity.MED));
+                    if (hasHm) {
                         throw new AssertionError("expected NO_HIGH_MED but got: " + summarizeFindings(findings));
                     }
-                } else {
-                    boolean matched = findings.stream().anyMatch(f -> f != null && f.type == expectation.type && f.severity == expectation.severity);
-                    if (!matched) {
-                        throw new AssertionError("expected " + expectation.type + "/" + expectation.severity + " but got: " + summarizeFindings(findings));
+                }
+
+                for (MustRule rule : expectation.mustRules) {
+                    int count = countMatches(findings, rule.type, rule.severity);
+                    if (count < rule.minCount || count > rule.maxCount) {
+                        throw new AssertionError("must rule failed: " + rule + " actual=" + count + " findings=" + summarizeFindings(findings));
+                    }
+                }
+
+                for (ForbidRule rule : expectation.forbidRules) {
+                    int count = countMatches(findings, rule.type, rule.severity);
+                    if (count > 0) {
+                        throw new AssertionError("forbid rule failed: " + rule + " actual=" + count + " findings=" + summarizeFindings(findings));
                     }
                 }
 
@@ -214,6 +437,23 @@ public final class AllHeapHolesHarness {
             }
         }
         return sb.toString();
+    }
+
+    private static int countMatches(List<Finding> findings, FindingType type, Severity severityOrNull) {
+        if (findings == null || findings.isEmpty() || type == null) {
+            return 0;
+        }
+        int n = 0;
+        for (Finding f : findings) {
+            if (f == null || f.type != type) {
+                continue;
+            }
+            if (severityOrNull != null && f.severity != severityOrNull) {
+                continue;
+            }
+            n++;
+        }
+        return n;
     }
 
     private static void compileToElf(Path cFile, Path outElf) throws Exception {

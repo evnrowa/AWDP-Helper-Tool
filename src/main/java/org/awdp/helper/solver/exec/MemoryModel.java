@@ -8,6 +8,16 @@ final class MemoryModel {
     private final List<HeapChunk> chunks = new ArrayList<>();
     private int nextBaseId = 1;
 
+    MemoryModel() {
+    }
+
+    private MemoryModel(List<HeapChunk> chunks, int nextBaseId) {
+        if (chunks != null && !chunks.isEmpty()) {
+            this.chunks.addAll(chunks);
+        }
+        this.nextBaseId = Math.max(1, nextBaseId);
+    }
+
     static final class HeapChunk {
         final int baseId;
         final long baseAddr;
@@ -55,5 +65,9 @@ final class MemoryModel {
             }
         }
         return null;
+    }
+
+    MemoryModel copy() {
+        return new MemoryModel(this.chunks, this.nextBaseId);
     }
 }
