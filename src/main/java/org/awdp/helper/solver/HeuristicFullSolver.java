@@ -5,12 +5,12 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
-import org.awdp.helper.NullWriteKind;
-import org.awdp.helper.ProofResult;
 import org.awdp.helper.solver.ConstraintGraph.Relation;
 import org.awdp.helper.solver.exec.ExecConfig;
 import org.awdp.helper.solver.exec.ExecResult;
 import org.awdp.helper.solver.exec.PcodeExecEngine;
+import org.awdp.helper.types.NullWriteKind;
+import org.awdp.helper.types.ProofResult;
 
 /**
  * Heuristic FullSolver: builds a constraint graph and attempts a bounded solve.

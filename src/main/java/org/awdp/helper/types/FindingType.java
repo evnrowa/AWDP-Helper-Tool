@@ -1,4 +1,4 @@
-package org.awdp.helper;
+package org.awdp.helper.types;
 
 /**
  * FindingType: minimal set of analysis-only risk/vulnerability conclusions.

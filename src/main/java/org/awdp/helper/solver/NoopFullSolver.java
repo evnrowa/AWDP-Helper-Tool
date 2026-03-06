@@ -1,6 +1,6 @@
 package org.awdp.helper.solver;
 
-import org.awdp.helper.ProofResult;
+import org.awdp.helper.types.ProofResult;
 
 /**
  * Default FullSolver that returns UNKNOWN (placeholder for future integration).

@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Map;
 
 import org.awdp.helper.solver.FullSolver;
+import org.awdp.helper.types.NullWriteKind;
 
 public final class PcodeExecEngine {
 
@@ -288,8 +289,8 @@ public final class PcodeExecEngine {
         if (st == null || op == null || st.nullWriteKind == null) {
             return;
         }
-        if (st.nullWriteKind != org.awdp.helper.NullWriteKind.AT_LEN
-                && st.nullWriteKind != org.awdp.helper.NullWriteKind.AT_LEN_PLUS1) {
+        if (st.nullWriteKind != NullWriteKind.AT_LEN
+                && st.nullWriteKind != NullWriteKind.AT_LEN_PLUS1) {
             return;
         }
         if (op.getNumInputs() < 3) {
@@ -307,7 +308,7 @@ public final class PcodeExecEngine {
         if (n <= 0) {
             return;
         }
-        long delta = st.nullWriteKind == org.awdp.helper.NullWriteKind.AT_LEN_PLUS1 ? n + 1 : n;
+        long delta = st.nullWriteKind == NullWriteKind.AT_LEN_PLUS1 ? n + 1 : n;
         SimValue addr = SimValue.pointer(buf.value + delta, buf.baseId);
         if (EXEC_DEBUG) {
             logf(op, "unknown wrapper: synth null store buf=%s len=%d", buf, n);

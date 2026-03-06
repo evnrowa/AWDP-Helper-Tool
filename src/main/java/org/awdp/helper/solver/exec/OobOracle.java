@@ -2,8 +2,8 @@ package org.awdp.helper.solver.exec;
 
 import ghidra.program.model.pcode.PcodeOpAST;
 
-import org.awdp.helper.NullWriteKind;
 import org.awdp.helper.solver.FullSolver;
+import org.awdp.helper.types.NullWriteKind;
 
 final class OobOracle {
 

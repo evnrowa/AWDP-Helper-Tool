@@ -3,6 +3,9 @@ package org.awdp.helper;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.pcode.Varnode;
+import org.awdp.helper.types.NullWriteKind;
+import org.awdp.helper.types.NullWriteSource;
+import org.awdp.helper.types.ProofResult;
 
 /**
  * Facts-only hit for heap writes not tied to a registry dereference.

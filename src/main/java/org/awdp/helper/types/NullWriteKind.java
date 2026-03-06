@@ -1,4 +1,4 @@
-package org.awdp.helper;
+package org.awdp.helper.types;
 
 /**
  * Null-terminator write pattern relative to buffer length.

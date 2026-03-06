@@ -1,6 +1,11 @@
 package org.awdp.helper.ui;
 
 import org.awdp.helper.*;
+import org.awdp.helper.types.AnalysisMode;
+import org.awdp.helper.types.FindingType;
+import org.awdp.helper.types.NullWriteKind;
+import org.awdp.helper.types.ProofResult;
+import org.awdp.helper.types.Severity;
 
 import ghidra.program.model.address.Address;
 import ghidra.program.model.listing.Function;

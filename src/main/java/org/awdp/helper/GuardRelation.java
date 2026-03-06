@@ -1,5 +1,6 @@
 package org.awdp.helper;
 
+import org.awdp.helper.types.Relation;
 import org.awdp.helper.types.ValueDomain;
 
 /**

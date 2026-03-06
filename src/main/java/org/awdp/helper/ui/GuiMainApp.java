@@ -1,6 +1,7 @@
 package org.awdp.helper.ui;
 
 import org.awdp.helper.*;
+import org.awdp.helper.types.AddressStyle;
 
 import java.awt.BasicStroke;
 import java.awt.BorderLayout;

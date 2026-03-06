@@ -5,7 +5,11 @@ import ghidra.program.model.listing.Function;
 import ghidra.program.model.pcode.HighVariable;
 import ghidra.program.model.pcode.PcodeOp;
 import ghidra.program.model.pcode.Varnode;
+import org.awdp.helper.types.FindingType;
 import org.awdp.helper.types.LenGuardSemantics;
+import org.awdp.helper.types.NullWriteKind;
+import org.awdp.helper.types.ProofResult;
+import org.awdp.helper.types.Severity;
 
 import java.util.ArrayList;
 import java.util.Comparator;

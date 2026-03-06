@@ -5,8 +5,8 @@ import java.util.Iterator;
 import java.util.List;
 
 import org.awdp.helper.GuardRelation;
-import org.awdp.helper.Relation;
 import org.awdp.helper.StackCopyOverflowDetails;
+import org.awdp.helper.types.Relation;
 import org.awdp.helper.types.ValueDomain;
 
 import ghidra.program.model.address.Address;

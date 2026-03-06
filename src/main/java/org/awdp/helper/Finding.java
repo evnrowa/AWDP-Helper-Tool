@@ -2,6 +2,8 @@ package org.awdp.helper;
 
 import ghidra.program.model.address.Address;
 import ghidra.program.model.listing.Function;
+import org.awdp.helper.types.FindingType;
+import org.awdp.helper.types.Severity;
 
 import java.util.Objects;
 

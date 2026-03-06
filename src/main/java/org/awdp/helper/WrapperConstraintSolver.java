@@ -4,6 +4,9 @@ import ghidra.program.model.pcode.HighFunction;
 import ghidra.program.model.pcode.PcodeOp;
 import ghidra.program.model.pcode.PcodeOpAST;
 import ghidra.program.model.pcode.Varnode;
+import org.awdp.helper.types.NullWriteKind;
+import org.awdp.helper.types.NullWriteSource;
+import org.awdp.helper.types.ProofResult;
 
 import java.util.Iterator;
 import java.util.Map;

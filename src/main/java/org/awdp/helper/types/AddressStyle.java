@@ -1,4 +1,4 @@
-package org.awdp.helper;
+package org.awdp.helper.types;
 
 /**
  * Display style for addresses and auto-named functions.

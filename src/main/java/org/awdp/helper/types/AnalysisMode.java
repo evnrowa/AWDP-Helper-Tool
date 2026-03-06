@@ -1,4 +1,4 @@
-package org.awdp.helper;
+package org.awdp.helper.types;
 
 /**
  * Analysis mode: LIGHT (fast) vs FULL (precise, on-demand).

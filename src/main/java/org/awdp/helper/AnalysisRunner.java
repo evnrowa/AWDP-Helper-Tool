@@ -14,6 +14,8 @@ import org.awdp.helper.pipeline.CallsiteDiscoveryStage;
 import org.awdp.helper.pipeline.PatchPlanningStage;
 import org.awdp.helper.pipeline.SemanticsAnalysisStage;
 import org.awdp.helper.report.JsonReportWriter;
+import org.awdp.helper.types.AddressStyle;
+import org.awdp.helper.types.AnalysisMode;
 
 /**
  * Thin wrapper around the existing CLI analyzer so the GUI can reuse it

@@ -6,6 +6,7 @@ import ghidra.program.model.listing.Program;
 import ghidra.util.exception.CancelledException;
 import ghidra.util.task.TaskMonitor;
 import org.awdp.helper.report.JsonReportWriter;
+import org.awdp.helper.types.AddressStyle;
 
 /**
  * CLI entry point. Usage:

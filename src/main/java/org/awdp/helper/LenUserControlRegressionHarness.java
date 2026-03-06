@@ -6,6 +6,7 @@ import ghidra.program.model.listing.Program;
 import ghidra.program.model.pcode.HighFunction;
 import ghidra.program.model.pcode.PcodeOpAST;
 import ghidra.program.model.pcode.Varnode;
+import org.awdp.helper.types.AddressStyle;
 
 import java.io.File;
 

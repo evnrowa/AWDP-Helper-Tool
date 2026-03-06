@@ -15,6 +15,9 @@ import ghidra.program.model.symbol.SymbolTable;
 import ghidra.util.task.TaskMonitor;
 import org.awdp.helper.types.ApiKind;
 import org.awdp.helper.types.LenGuardSemantics;
+import org.awdp.helper.types.NullWriteKind;
+import org.awdp.helper.types.NullWriteSource;
+import org.awdp.helper.types.ProofResult;
 
 import java.util.*;
 

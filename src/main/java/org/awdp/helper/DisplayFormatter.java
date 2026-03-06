@@ -3,6 +3,7 @@ package org.awdp.helper;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Program;
+import org.awdp.helper.types.AddressStyle;
 
 /**
  * Centralizes display formatting for function names and addresses.

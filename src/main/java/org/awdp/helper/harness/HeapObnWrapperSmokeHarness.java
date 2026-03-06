@@ -1,6 +1,10 @@
 package org.awdp.helper.harness;
 
 import org.awdp.helper.*;
+import org.awdp.helper.types.AddressStyle;
+import org.awdp.helper.types.FindingType;
+import org.awdp.helper.types.NullWriteSource;
+import org.awdp.helper.types.ProofResult;
 
 import ghidra.program.model.listing.Program;
 import ghidra.util.task.TaskMonitor;

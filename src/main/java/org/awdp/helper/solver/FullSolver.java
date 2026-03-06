@@ -7,9 +7,9 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
-import org.awdp.helper.NullWriteKind;
-import org.awdp.helper.NullWriteSource;
-import org.awdp.helper.ProofResult;
+import org.awdp.helper.types.NullWriteKind;
+import org.awdp.helper.types.NullWriteSource;
+import org.awdp.helper.types.ProofResult;
 
 /**
  * Full solver interface (precise, on-demand).

@@ -1,4 +1,4 @@
-package org.awdp.helper;
+package org.awdp.helper.types;
 
 public enum NullWriteSource {
     DIRECT_ADDR,

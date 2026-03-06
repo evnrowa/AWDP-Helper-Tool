@@ -1,5 +1,8 @@
 package org.awdp.helper;
 
+import org.awdp.helper.types.AddressStyle;
+import org.awdp.helper.types.AnalysisMode;
+
 /**
  * Immutable analysis configuration for a single run.
  *

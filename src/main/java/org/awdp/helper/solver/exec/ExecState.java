@@ -7,7 +7,7 @@ import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.Map;
 
-import org.awdp.helper.NullWriteKind;
+import org.awdp.helper.types.NullWriteKind;
 
 final class ExecState {
     final Map<Varnode, SimValue> vars = new IdentityHashMap<>();
