@@ -1,4 +1,4 @@
-package org.awdp.helper;
+package org.awdp.helper.types;
 
 /**
  * Stable, machine-readable reject codes for patch-stage decisions.

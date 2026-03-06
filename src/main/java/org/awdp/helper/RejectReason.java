@@ -1,5 +1,7 @@
 package org.awdp.helper;
 
+import org.awdp.helper.types.RejectCode;
+
 import java.util.LinkedHashMap;
 import java.util.Map;
 

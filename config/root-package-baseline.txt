@@ -9,7 +9,6 @@ AnalysisInvariantChecker.java
 AnalysisInvariantHook.java
 AnalysisMode.java
 AnalysisRunner.java
-ApiKind.java
 ApiSemantics.java
 ArenaAllocator.java
 ArenaCostEstimate.java
@@ -87,7 +86,6 @@ InputWrapperResolverStackUtil.java
 LayoutGuess.java
 LegacyFindingSnapshot.java
 LenAnalysisResult.java
-LenGuardSemantics.java
 LenTaintAnalyzer.java
 LenUserControlAnalyzer.java
 LenUserControlBridge.java
@@ -125,7 +123,6 @@ ProgramLoader.java
 ProofResult.java
 PtrArraySidecarTable.java
 ReadCallLocator.java
-RejectCode.java
 RejectReason.java
 RejectedPatchPreview.java
 Relation.java
@@ -155,6 +152,5 @@ StrcpyPatchSmokeHarness.java
 SummaryCache.java
 UiAnalysisFacade.java
 UiPatchFacade.java
-ValueDomain.java
 VarnodeFlowUtil.java
 WrapperConstraintSolver.java

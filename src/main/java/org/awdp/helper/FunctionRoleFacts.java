@@ -3,6 +3,7 @@ package org.awdp.helper;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.pcode.Varnode;
+import org.awdp.helper.types.LenGuardSemantics;
 
 import java.util.ArrayList;
 import java.util.EnumSet;

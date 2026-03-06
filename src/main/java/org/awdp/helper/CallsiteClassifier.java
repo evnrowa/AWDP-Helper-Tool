@@ -10,6 +10,8 @@ import ghidra.program.model.pcode.Varnode;
 import ghidra.program.model.symbol.Symbol;
 import ghidra.program.model.symbol.Reference;
 import ghidra.program.model.symbol.RefType;
+import org.awdp.helper.types.ApiKind;
+import org.awdp.helper.types.LenGuardSemantics;
 
 import java.util.ArrayList;
 import java.util.List;

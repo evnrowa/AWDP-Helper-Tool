@@ -1,4 +1,4 @@
-package org.awdp.helper;
+package org.awdp.helper.types;
 
 /**
  * Semantics of wrapper length guard with respect to len == 0.

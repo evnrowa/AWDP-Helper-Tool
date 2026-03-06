@@ -1,5 +1,7 @@
 package org.awdp.helper;
 
+import org.awdp.helper.types.ValueDomain;
+
 /**
  * Guard (conditional branch) semantic metadata.
  *

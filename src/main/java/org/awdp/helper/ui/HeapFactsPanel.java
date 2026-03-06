@@ -1,6 +1,7 @@
 package org.awdp.helper.ui;
 
 import org.awdp.helper.*;
+import org.awdp.helper.types.ApiKind;
 
 import javax.swing.BorderFactory;
 import javax.swing.JScrollPane;

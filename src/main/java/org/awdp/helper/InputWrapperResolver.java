@@ -10,6 +10,7 @@ import ghidra.program.model.pcode.HighParam;
 import ghidra.program.model.pcode.PcodeOp;
 import ghidra.program.model.pcode.PcodeOpAST;
 import ghidra.program.model.pcode.Varnode;
+import org.awdp.helper.types.LenGuardSemantics;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;

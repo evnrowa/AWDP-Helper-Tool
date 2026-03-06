@@ -13,6 +13,8 @@ import ghidra.program.model.symbol.Reference;
 import ghidra.program.model.symbol.Symbol;
 import ghidra.program.model.symbol.SymbolTable;
 import ghidra.util.task.TaskMonitor;
+import org.awdp.helper.types.ApiKind;
+import org.awdp.helper.types.LenGuardSemantics;
 
 import java.util.*;
 

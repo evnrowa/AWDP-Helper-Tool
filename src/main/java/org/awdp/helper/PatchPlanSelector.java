@@ -1,5 +1,7 @@
 package org.awdp.helper;
 
+import org.awdp.helper.types.RejectCode;
+
 import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
