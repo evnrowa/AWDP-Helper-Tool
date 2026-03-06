@@ -1,4 +1,5 @@
 package org.awdp.helper;
+import org.awdp.helper.analysis.heap.*;
 import org.awdp.helper.evidence.*;
 import org.awdp.helper.model.Finding;
 import org.awdp.helper.runtime.debug.DebugGate;
@@ -41,13 +42,29 @@ public final class HeapFindingsAnalyzer {
                                    List<LayoutGuess> layoutGuesses,
                                    List<SemanticClosureResult> closureResults,
                                    Map<HeapRegistry, HeapDanglingSlotEvidence.Summary> danglingSlotEvidence,
-                                   List<NonRegistryWriteHit> nonRegistryWriteHits) {
+                                   List<NonRegistryWriteHit> nonRegistryWriteHits,
+                                   HeapContractBuilder.Result contractResult,
+                                   Map<HeapSinkKey, List<HeapGuardContract>> sinkGuardContracts,
+                                   Map<HeapSinkKey, HeapProofResult> writeProofs,
+                                   Map<HeapSinkKey, HeapProofResult> readProofs) {
         if (registries == null || registries.isEmpty()) {
             return List.of();
         }
 
         if (danglingSlotEvidence == null) {
             danglingSlotEvidence = Map.of();
+        }
+        if (contractResult == null) {
+            contractResult = HeapContractBuilder.Result.empty();
+        }
+        if (sinkGuardContracts == null) {
+            sinkGuardContracts = Map.of();
+        }
+        if (writeProofs == null) {
+            writeProofs = Map.of();
+        }
+        if (readProofs == null) {
+            readProofs = Map.of();
         }
 
         Map<HeapRegistry, SemanticClosureResult> closureByRegistry = indexClosure(closureResults);
@@ -408,7 +425,7 @@ public final class HeapFindingsAnalyzer {
                     if (eh.nullWriteProof == ProofResult.PROVED_SAFE) {
                         continue;
                     }
-                    if (!(eh.lenUserControlled || rs.anyAllocSizeUserControlled || isLenCoupledToSidecarSize(registry, fn))) {
+                    if (!(eh.lenUserControlled || rs.anyAllocSizeUserControlled || isEditLenCoupledToSidecarSize(registry, fn))) {
                         continue;
                     }
                     if (eh.lenExpr == null) {
@@ -445,11 +462,151 @@ public final class HeapFindingsAnalyzer {
                 }
             }
 
-            // 7.2b Size/nbytes findings (PTR_ARRAY / non-descriptor registries)
-            // Facts-only heuristic: if write length is non-constant AND we observe no explicit
-            // size/nbytes guard compares in that function, treat as potential OOB write.
-            // This is intentionally conservative to avoid flagging "constant-size" safe cases.
-            if (registry.entryKind != HeapRegistry.EntryKind.DESCRIPTOR_STRUCT) {
+            // 7.2b Size/nbytes findings
+            // PTR_ARRAY now prefers sink-level write proof. SHOW/read sinks will use a separate
+            // read-side contract/proof path, because "read past object boundary" and
+            // "write past object boundary" are different semantics even if they share len/size facts.
+            if (registry.entryKind == HeapRegistry.EntryKind.PTR_ARRAY) {
+                for (Map.Entry<Function, FnRoleSummary> e : rolesByFn.entrySet()) {
+                    Function fn = e.getKey();
+                    FnRoleSummary rs = e.getValue();
+                    if (fn == null || rs == null || rs.editHits == null || rs.editHits.isEmpty()) {
+                        continue;
+                    }
+                    for (FunctionRoleFacts.EditHit eh : rs.editHits) {
+                        if (eh == null) {
+                            continue;
+                        }
+                        HeapSinkKey sinkKey = HeapSinkKey.forEdit(fn, eh);
+                        if (isLenCoupledToAllocSize(eh, contractResult)) {
+                            continue;
+                        }
+                        if (isEditLenCoupledToSidecarSize(registry, fn)) {
+                            continue;
+                        }
+                        HeapProofResult proof = writeProofs.get(sinkKey);
+                        if (proof != null && proof.verdict == HeapProofResult.Verdict.PROVED_SAFE) {
+                            continue;
+                        }
+
+                        Address callsite = eh.callsite != null ? eh.callsite : callsiteForFn(rolesByFn, fn);
+                        if (proof != null && (proof.verdict == HeapProofResult.Verdict.PROVED_OOB ||
+                                proof.verdict == HeapProofResult.Verdict.POSSIBLE_OOB)) {
+                            String summary = proof.verdict == HeapProofResult.Verdict.PROVED_OOB
+                                    ? "写路径已证明存在越界写（sink 级约束）"
+                                    : "写路径可能存在越界写（sink 级约束未闭环）";
+                            String evidence = String.format(Locale.ROOT,
+                                    "role=EDIT entryKind=%s verdict=%s reason=%s proof=%s",
+                                    registry.entryKind,
+                                    proof.verdict,
+                                    proof.reason,
+                                    proof.proof);
+                            String impact = "写 API 的长度可能超过 chunk 实际大小，导致 OOB 写。";
+                            findings.add(new Finding(registry, fn,
+                                    FindingType.OOB_WRITE_POSSIBLE,
+                                    Severity.HIGH,
+                                    summary,
+                                    buildExplanation(fn, registry, rs, evidence, impact),
+                                    bestQuality(rs.bestEvidence, closure != null ? closure.confidence : null),
+                                    callsite));
+                            mark(hasHighOrMed, registry, true);
+                            continue;
+                        }
+
+                        if (eh.lenExpr == null || eh.lenExpr.isConstant()) {
+                            continue;
+                        }
+                        if (hasSinkBoundGuard(sinkGuardContracts.get(sinkKey))) {
+                            continue;
+                        }
+
+                        String summary = "写路径可能存在越界写（回退到旧启发式）";
+                        String evidence = String.format(Locale.ROOT,
+                                "role=EDIT entryKind=%s lenConst=false sinkProof=%s",
+                                registry.entryKind,
+                                proof != null ? proof.verdict : "UNKNOWN");
+                        String impact = "写 API 的长度可能超过 chunk 实际大小，导致 OOB 写。";
+                        findings.add(new Finding(registry, fn,
+                                FindingType.OOB_WRITE_POSSIBLE,
+                                Severity.HIGH,
+                                summary,
+                                buildExplanation(fn, registry, rs, evidence, impact),
+                                bestQuality(rs.bestEvidence, closure != null ? closure.confidence : null),
+                                callsite));
+                        mark(hasHighOrMed, registry, true);
+                    }
+                }
+
+                for (Map.Entry<Function, FnRoleSummary> e : rolesByFn.entrySet()) {
+                    Function fn = e.getKey();
+                    FnRoleSummary rs = e.getValue();
+                    if (fn == null || rs == null || rs.showHits == null || rs.showHits.isEmpty()) {
+                        continue;
+                    }
+                    for (FunctionRoleFacts.ShowHit sh : rs.showHits) {
+                        if (sh == null) {
+                            continue;
+                        }
+                        HeapSinkKey sinkKey = HeapSinkKey.forShow(fn, sh);
+                        if (isLenCoupledToAllocSize(sh, contractResult)) {
+                            continue;
+                        }
+                        if (isShowLenCoupledToSidecarSize(registry, fn)) {
+                            continue;
+                        }
+                        HeapProofResult proof = readProofs.get(sinkKey);
+                        if (proof != null && proof.verdict == HeapProofResult.Verdict.PROVED_SAFE) {
+                            continue;
+                        }
+
+                        Address callsite = sh.callsite != null ? sh.callsite : callsiteForFn(rolesByFn, fn);
+                        if (proof != null && (proof.verdict == HeapProofResult.Verdict.PROVED_OOB ||
+                                proof.verdict == HeapProofResult.Verdict.POSSIBLE_OOB)) {
+                            String summary = proof.verdict == HeapProofResult.Verdict.PROVED_OOB
+                                    ? "读路径已证明存在越界读（sink 级约束）"
+                                    : "读路径可能存在越界读（sink 级约束未闭环）";
+                            String evidence = String.format(Locale.ROOT,
+                                    "role=SHOW entryKind=%s verdict=%s reason=%s proof=%s",
+                                    registry.entryKind,
+                                    proof.verdict,
+                                    proof.reason,
+                                    proof.proof);
+                            String impact = "读 API 的长度可能超过 chunk 实际大小，导致 OOB 读/信息泄露。";
+                            findings.add(new Finding(registry, fn,
+                                    FindingType.OOB_READ_POSSIBLE,
+                                    Severity.HIGH,
+                                    summary,
+                                    buildExplanation(fn, registry, rs, evidence, impact),
+                                    bestQuality(rs.bestEvidence, closure != null ? closure.confidence : null),
+                                    callsite));
+                            mark(hasHighOrMed, registry, true);
+                            continue;
+                        }
+
+                        if (sh.lenExpr == null || sh.lenExpr.isConstant()) {
+                            continue;
+                        }
+                        if (hasSinkBoundGuard(sinkGuardContracts.get(sinkKey))) {
+                            continue;
+                        }
+
+                        String summary = "读路径可能存在越界读（回退到旧启发式）";
+                        String evidence = String.format(Locale.ROOT,
+                                "role=SHOW entryKind=%s lenConst=false sinkProof=%s",
+                                registry.entryKind,
+                                proof != null ? proof.verdict : "UNKNOWN");
+                        String impact = "读 API 的长度可能超过 chunk 实际大小，导致 OOB 读/信息泄露。";
+                        findings.add(new Finding(registry, fn,
+                                FindingType.OOB_READ_POSSIBLE,
+                                Severity.HIGH,
+                                summary,
+                                buildExplanation(fn, registry, rs, evidence, impact),
+                                bestQuality(rs.bestEvidence, closure != null ? closure.confidence : null),
+                                callsite));
+                        mark(hasHighOrMed, registry, true);
+                    }
+                }
+            } else if (registry.entryKind != HeapRegistry.EntryKind.DESCRIPTOR_STRUCT) {
                 for (Map.Entry<Function, FnRoleSummary> e : rolesByFn.entrySet()) {
                     Function fn = e.getKey();
                     FnRoleSummary rs = e.getValue();
@@ -469,7 +626,7 @@ public final class HeapFindingsAnalyzer {
 
                     // PTR_ARRAY improvement: if len is coupled to a per-index size sidecar table
                     // (sizeTable[idx]) inferred from ALLOC, suppress this conservative OOB.
-                    if (isLenCoupledToSidecarSize(registry, fn)) {
+                    if (isEditLenCoupledToSidecarSize(registry, fn)) {
                         continue;
                     }
 
@@ -659,7 +816,9 @@ public final class HeapFindingsAnalyzer {
         boolean anyLenUserControlled;
         final List<Varnode> allocSizeExprs = new ArrayList<>();
         final List<Varnode> editLenExprs = new ArrayList<>();
+        final List<Varnode> showLenExprs = new ArrayList<>();
         final List<FunctionRoleFacts.EditHit> editHits = new ArrayList<>();
+        final List<FunctionRoleFacts.ShowHit> showHits = new ArrayList<>();
         final List<FunctionRoleFacts.AllocHit> allocHits = new ArrayList<>();
         boolean anyAllocSizeUserControlled;
         EvidenceQuality bestEvidence = EvidenceQuality.unresolved();
@@ -682,6 +841,64 @@ public final class HeapFindingsAnalyzer {
                 if (isTransparentDerived(len, sz) || isTransparentDerived(sz, len)) {
                     return true;
                 }
+            }
+        }
+        return false;
+    }
+
+    private static boolean isLenCoupledToAllocSize(FunctionRoleFacts.EditHit eh,
+                                                   HeapContractBuilder.Result contractResult) {
+        if (eh == null || contractResult == null) {
+            return false;
+        }
+        for (Map.Entry<HeapSinkKey, HeapWriteContract> e : contractResult.writeContracts.entrySet()) {
+            HeapSinkKey key = e.getKey();
+            HeapWriteContract wc = e.getValue();
+            if (key == null || wc == null || wc.lenExpr == null || eh.callsite == null || eh.registry == null) {
+                continue;
+            }
+            if (!eh.registry.equals(key.registry) || !eh.callsite.equals(key.sinkCallsite)) {
+                continue;
+            }
+            HeapObjectContract oc = contractResult.objectContracts.get(key);
+            return oc != null && oc.objectSizeExpr != null && HeapContractSupport.relates(wc.lenExpr, oc.objectSizeExpr);
+        }
+        return false;
+    }
+
+    private static boolean isLenCoupledToAllocSize(FunctionRoleFacts.ShowHit sh,
+                                                   HeapContractBuilder.Result contractResult) {
+        if (sh == null || contractResult == null) {
+            return false;
+        }
+        for (Map.Entry<HeapSinkKey, HeapReadContract> e : contractResult.readContracts.entrySet()) {
+            HeapSinkKey key = e.getKey();
+            HeapReadContract rc = e.getValue();
+            if (key == null || rc == null || rc.lenExpr == null || sh.callsite == null || sh.registry == null) {
+                continue;
+            }
+            if (!sh.registry.equals(key.registry) || !sh.callsite.equals(key.sinkCallsite)) {
+                continue;
+            }
+            HeapObjectContract oc = contractResult.objectContracts.get(key);
+            return oc != null && oc.objectSizeExpr != null && HeapContractSupport.relates(rc.lenExpr, oc.objectSizeExpr);
+        }
+        return false;
+    }
+
+    private static boolean hasSinkBoundGuard(List<HeapGuardContract> guards) {
+        if (guards == null || guards.isEmpty()) {
+            return false;
+        }
+        for (HeapGuardContract g : guards) {
+            if (g == null) {
+                continue;
+            }
+            if (g.kind == HeapGuardContract.Kind.LEN_LE_OBJECT_SIZE &&
+                    g.dominatesSink &&
+                    g.directlyRelatesToSink &&
+                    g.strength != GuardFacts.GuardStrength.NONE) {
+                return true;
             }
         }
         return false;
@@ -733,11 +950,21 @@ public final class HeapFindingsAnalyzer {
         return false;
     }
 
-    private static boolean isLenCoupledToSidecarSize(HeapRegistry registry, Function fn) {
+    private static boolean isEditLenCoupledToSidecarSize(HeapRegistry registry, Function fn) {
+        return isLenCoupledToSidecarSize(registry, fn, HeapPtrArraySidecarAnalyzer.META_LEN_COUPLED_EDIT_FNS);
+    }
+
+    private static boolean isShowLenCoupledToSidecarSize(HeapRegistry registry, Function fn) {
+        return isLenCoupledToSidecarSize(registry, fn, HeapPtrArraySidecarAnalyzer.META_LEN_COUPLED_SHOW_FNS);
+    }
+
+    private static boolean isLenCoupledToSidecarSize(HeapRegistry registry,
+                                                     Function fn,
+                                                     String metadataKey) {
         if (registry == null || fn == null || fn.getEntryPoint() == null || registry.metadata == null) {
             return false;
         }
-        Object o = registry.metadata.get(HeapPtrArraySidecarAnalyzer.META_LEN_COUPLED_EDIT_FNS);
+        Object o = registry.metadata.get(metadataKey);
         if (!(o instanceof Set<?> s)) {
             return false;
         }
@@ -847,6 +1074,10 @@ public final class HeapFindingsAnalyzer {
                 // show/edit len constness (facts-only; no dataflow)
                 if (hit instanceof FunctionRoleFacts.ShowHit) {
                     FunctionRoleFacts.ShowHit sh = (FunctionRoleFacts.ShowHit) hit;
+                    if (sh.lenExpr != null) {
+                        rs.showLenExprs.add(sh.lenExpr);
+                    }
+                    rs.showHits.add(sh);
                     if (sh.lenExpr != null && !sh.lenExpr.isConstant()) {
                         rs.anyLenNonConst = true;
                     }

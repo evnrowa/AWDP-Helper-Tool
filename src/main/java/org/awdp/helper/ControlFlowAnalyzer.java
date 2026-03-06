@@ -20,14 +20,14 @@ import java.util.*;
  * - Detect back-edges (src -> dst where dst dominates src)
  * - Build natural loops for each back-edge; loopDepth is the number of natural loops containing the block.
  */
-final class ControlFlowAnalyzer {
+public final class ControlFlowAnalyzer {
 
     private final Program program;
 
     // Cache per function entrypoint.
     private final Map<Address, LoopInfo> loopInfoByFn = new HashMap<>();
 
-    ControlFlowAnalyzer(Program program) {
+    public ControlFlowAnalyzer(Program program) {
         this.program = program;
     }
 
@@ -46,6 +46,27 @@ final class ControlFlowAnalyzer {
         Integer depth = info.loopDepthByBlockId.get(info.idOf(b));
         int d = depth != null ? depth : 0;
         return new ControlFlowContext(d > 0, d);
+    }
+
+    public boolean dominates(Function fn, Address source, Address target) {
+        if (program == null || fn == null || source == null || target == null) {
+            return false;
+        }
+        LoopInfo info = loopInfoFor(fn);
+        if (info == null) {
+            return false;
+        }
+        CodeBlock src = info.blockAt(source);
+        CodeBlock dst = info.blockAt(target);
+        if (src == null || dst == null) {
+            return false;
+        }
+        long srcId = info.idOf(src);
+        long dstId = info.idOf(dst);
+        if (srcId == dstId) {
+            return source.getOffset() <= target.getOffset();
+        }
+        return LoopInfo.dominates(info.domIndexByBlockId, info.domByBlockId, srcId, dstId);
     }
 
     static final class ControlFlowSanityCheck {
@@ -139,11 +160,17 @@ final class ControlFlowAnalyzer {
     private static final class LoopInfo {
         final BasicBlockModel bbm;
         final Map<Long, Integer> loopDepthByBlockId;
+        final Map<Long, Integer> domIndexByBlockId;
+        final Map<Long, BitSet> domByBlockId;
 
         LoopInfo(BasicBlockModel bbm,
-                 Map<Long, Integer> loopDepthByBlockId) {
+                 Map<Long, Integer> loopDepthByBlockId,
+                 Map<Long, Integer> domIndexByBlockId,
+                 Map<Long, BitSet> domByBlockId) {
             this.bbm = bbm;
             this.loopDepthByBlockId = loopDepthByBlockId;
+            this.domIndexByBlockId = domIndexByBlockId;
+            this.domByBlockId = domByBlockId;
         }
 
         static LoopInfo build(Program program, Function fn) {
@@ -207,7 +234,8 @@ final class ControlFlowAnalyzer {
                 }
             }
 
-            Map<Long, BitSet> dom = computeDominators(nodes, pred, entryId);
+            Map<Long, Integer> domIdx = buildStableIndex(nodes);
+            Map<Long, BitSet> dom = computeDominators(nodes, pred, entryId, domIdx);
             List<Set<Long>> loops = computeNaturalLoops(succ, pred, dom);
 
             Map<Long, Integer> loopDepth = new HashMap<>();
@@ -221,7 +249,7 @@ final class ControlFlowAnalyzer {
                 loopDepth.put(id, depth);
             }
 
-            return new LoopInfo(bbm, loopDepth);
+            return new LoopInfo(bbm, loopDepth, domIdx, dom);
         }
 
         CodeBlock blockAt(Address a) {
@@ -239,13 +267,22 @@ final class ControlFlowAnalyzer {
             return b.getFirstStartAddress().getOffset();
         }
 
-        private static Map<Long, BitSet> computeDominators(Set<Long> nodes, Map<Long, Set<Long>> pred, Long entry) {
+        private static Map<Long, Integer> buildStableIndex(Set<Long> nodes) {
             Map<Long, Integer> idx = new HashMap<>();
             List<Long> list = new ArrayList<>(nodes);
             Collections.sort(list);
             for (int i = 0; i < list.size(); i++) {
                 idx.put(list.get(i), i);
             }
+            return idx;
+        }
+
+        private static Map<Long, BitSet> computeDominators(Set<Long> nodes,
+                                                           Map<Long, Set<Long>> pred,
+                                                           Long entry,
+                                                           Map<Long, Integer> idx) {
+            List<Long> list = new ArrayList<>(nodes);
+            Collections.sort(list);
 
             Map<Long, BitSet> dom = new HashMap<>();
             BitSet all = new BitSet(list.size());

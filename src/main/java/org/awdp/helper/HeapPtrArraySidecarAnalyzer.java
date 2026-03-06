@@ -39,10 +39,10 @@ public final class HeapPtrArraySidecarAnalyzer {
 
     private static final String DBG_KEY = "heap.ptrarray.meta";
 
-    static final String META_SIZE_TABLE = "ptrArray.sizeTable";
-    static final String META_USED_TABLE = "ptrArray.usedTable";
-    static final String META_LEN_COUPLED_EDIT_FNS = "ptrArray.lenCoupledEditFns";
-    static final String META_LEN_COUPLED_SHOW_FNS = "ptrArray.lenCoupledShowFns";
+    public static final String META_SIZE_TABLE = "ptrArray.sizeTable";
+    public static final String META_USED_TABLE = "ptrArray.usedTable";
+    public static final String META_LEN_COUPLED_EDIT_FNS = "ptrArray.lenCoupledEditFns";
+    public static final String META_LEN_COUPLED_SHOW_FNS = "ptrArray.lenCoupledShowFns";
 
     private final Program program;
     private final List<HeapRegistry> registries;

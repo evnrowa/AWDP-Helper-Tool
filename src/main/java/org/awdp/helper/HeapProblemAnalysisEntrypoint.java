@@ -1,4 +1,5 @@
 package org.awdp.helper;
+import org.awdp.helper.analysis.heap.*;
 import org.awdp.helper.runtime.debug.DebugGate;
 
 import ghidra.program.model.listing.Program;
@@ -99,6 +100,10 @@ public final class HeapProblemAnalysisEntrypoint {
             List<LayoutGuess> layoutGuesses = List.of();
             List<SemanticClosureResult> closureResults = List.of();
             Map<HeapRegistry, HeapDanglingSlotEvidence.Summary> danglingSlotEv = Map.of();
+            HeapContractBuilder.Result contractResult = HeapContractBuilder.Result.empty();
+            Map<HeapSinkKey, List<HeapGuardContract>> sinkGuardContracts = Map.of();
+            Map<HeapSinkKey, HeapProofResult> writeProofs = Map.of();
+            Map<HeapSinkKey, HeapProofResult> readProofs = Map.of();
 
             // Step 4: GuardFacts (analysis-only)
             if (roleFacts != null && !roleFacts.isEmpty()) {
@@ -146,12 +151,35 @@ public final class HeapProblemAnalysisEntrypoint {
                         }
                     }
                 }
+
+                // Step 6b: sink-level contracts / guards / proof (analysis-only)
+                HeapContractBuilder cb = new HeapContractBuilder();
+                contractResult = cb.analyzeAll(roleFacts);
+
+                HeapSinkGuardAnalyzer sga = new HeapSinkGuardAnalyzer(program);
+                sinkGuardContracts = sga.analyzeAll(contractResult, guardFacts);
+
+                HeapWriteConstraintProver writeProver = new HeapWriteConstraintProver();
+                Map<HeapSinkKey, HeapProofResult> wp = new java.util.LinkedHashMap<>();
+                for (Map.Entry<HeapSinkKey, HeapWriteContract> e : contractResult.writeContracts.entrySet()) {
+                    HeapSinkKey key = e.getKey();
+                    wp.put(key, writeProver.prove(contractResult.objectContracts.get(key), e.getValue(), sinkGuardContracts.get(key)));
+                }
+                writeProofs = wp;
+
+                HeapReadConstraintProver readProver = new HeapReadConstraintProver();
+                Map<HeapSinkKey, HeapProofResult> rp = new java.util.LinkedHashMap<>();
+                for (Map.Entry<HeapSinkKey, HeapReadContract> e : contractResult.readContracts.entrySet()) {
+                    HeapSinkKey key = e.getKey();
+                    rp.put(key, readProver.prove(contractResult.objectContracts.get(key), e.getValue(), sinkGuardContracts.get(key)));
+                }
+                readProofs = rp;
             }
 
             // Step 7: Findings (analysis-only, facts-only)
             HeapFindingsAnalyzer fa = new HeapFindingsAnalyzer();
             ctx.attachHeapFindings(fa.analyzeAll(regs, roleFacts, guardFacts, layoutGuesses, closureResults, danglingSlotEv,
-                    rr != null ? rr.nonRegistryWriteHits : null));
+                    rr != null ? rr.nonRegistryWriteHits : null, contractResult, sinkGuardContracts, writeProofs, readProofs));
 
             // Debug-only, centralized dump (stderr only). Default is OFF.
             // Order is fixed: facts -> closure -> findings.
