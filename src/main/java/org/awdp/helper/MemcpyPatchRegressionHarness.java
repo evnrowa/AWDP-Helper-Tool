@@ -210,10 +210,10 @@ public final class MemcpyPatchRegressionHarness {
             Long constLen = LenUserControlAnalyzer.tryEvalConstForMemcpyLen(sink.getInput(3));
             boolean isConstLen = constLen != null && constLen > 0;
 
-            StackOverflowAutoPatcher patcher = new StackOverflowAutoPatcher();
-            StackOverflowAutoPatcher.PatchAttempt attempt = isConstLen
-                    ? patcher.planMemcpyClampImm(program, f, fn, hf, sink, callAt, sliceAnalyzer)
-                    : patcher.planMemcpyClampLen(program, f, fn, hf, sink, callAt, sliceAnalyzer);
+            PatchPlanningStage patchPlanningStage = new PatchPlanningStage();
+            PatchPlanningStage.PlanResult attempt = isConstLen
+                    ? patchPlanningStage.planMemcpyClampImm(program, f, fn, hf, sink, callAt, sliceAnalyzer)
+                    : patchPlanningStage.planMemcpyClampLen(program, f, fn, hf, sink, callAt, sliceAnalyzer);
             if (attempt == null || attempt.plan == null) {
                 throw new AssertionError("Expected patch plan but got reject=" + (attempt != null ? attempt.reason : "null"));
             }

@@ -70,6 +70,11 @@ public final class PrintfAutoPatcher {
                 plan.hookElfVaddr, plan.resumeElfVaddr, instanceId, bodySize);
     }
 
+    public PatchAttemptResult buildPatchResult(Program program, File originalElf, PrintfCallLocator.PrintfCallSite site) {
+        PatchAttempt attempt = buildPatchAttempt(program, originalElf, site);
+        return attempt != null ? PatchAttemptResult.of(attempt.plan, attempt.reason) : PatchAttemptResult.of(null, "patch_attempt_null");
+    }
+
     public PatchAttempt buildPatchAttempt(Program program, File originalElf, PrintfCallLocator.PrintfCallSite site) {
         Address callAddr = site != null ? site.getAddress() : null;
         if (program == null || originalElf == null || site == null || site.callOp == null) {

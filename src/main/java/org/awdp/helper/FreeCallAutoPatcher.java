@@ -46,6 +46,14 @@ public final class FreeCallAutoPatcher {
     public PatchPlan buildPatchPlan(Program program, File originalElf, FreeCallLocator.FreeCallSite site, StorageLocation storage) {
         return buildPatchAttempt(program, originalElf, site, storage).plan;
     }
+
+    public PatchAttemptResult buildPatchResult(Program program,
+                                               File originalElf,
+                                               FreeCallLocator.FreeCallSite site,
+                                               StorageLocation storage) {
+        PatchAttempt attempt = buildPatchAttempt(program, originalElf, site, storage);
+        return attempt != null ? PatchAttemptResult.of(attempt.plan, attempt.reason) : PatchAttemptResult.of(null, "patch_attempt_null");
+    }
     static ArenaCostEstimate estimateArenaBytes(File currentElf,
                                                ElfBinary elf,
                                                ElfBinary.Section ehFrame,

@@ -12,78 +12,96 @@ import java.io.File;
  */
 public final class PatchPlanningStage {
 
+    public static final class PlanResult {
+        public final PatchPlan plan;
+        public final String reason;
+
+        private PlanResult(PatchPlan plan, String reason) {
+            this.plan = plan;
+            this.reason = reason;
+        }
+
+        public static PlanResult of(PatchPlan plan, String reason) {
+            return new PlanResult(plan, reason);
+        }
+    }
+
     private final FreeCallAutoPatcher freeCallPatcher = new FreeCallAutoPatcher();
     private final PrintfAutoPatcher printfPatcher = new PrintfAutoPatcher();
     private final StackOverflowAutoPatcher overflowPatcher = new StackOverflowAutoPatcher();
     private final FormatStringDetector formatStringDetector = new FormatStringDetector();
 
-    public FreeCallAutoPatcher.PatchAttempt planDanglingPointer(Program program,
-                                                               File binary,
-                                                               FreeCallLocator.FreeCallSite site,
-                                                               org.awdp.helper.StorageLocation storage) {
-        return freeCallPatcher.buildPatchAttempt(program, binary, site, storage);
+    private static PlanResult from(PatchAttemptResult result) {
+        return result != null ? PlanResult.of(result.plan, result.reason) : null;
     }
 
-    public PrintfAutoPatcher.PatchAttempt planPrintf(Program program, File binary, PrintfCallLocator.PrintfCallSite site) {
-        return printfPatcher.buildPatchAttempt(program, binary, site);
+    public PlanResult planDanglingPointer(Program program,
+                                          File binary,
+                                          FreeCallLocator.FreeCallSite site,
+                                          org.awdp.helper.StorageLocation storage) {
+        return from(freeCallPatcher.buildPatchResult(program, binary, site, storage));
     }
 
-    public StackOverflowAutoPatcher.PatchAttempt planReadClamp(Program program,
-                                                               File binary,
-                                                               org.awdp.helper.ReadCallLocator.CallSite site,
-                                                               PointerSliceAnalyzer sliceAnalyzer) {
-        return overflowPatcher.planReadClamp(program, binary, site, sliceAnalyzer);
+    public PlanResult planPrintf(Program program, File binary, PrintfCallLocator.PrintfCallSite site) {
+        return from(printfPatcher.buildPatchResult(program, binary, site));
     }
 
-    public StackOverflowAutoPatcher.PatchAttempt planGetsToRead(Program program,
-                                                                File binary,
-                                                                GetsCallLocator.CallSite site,
-                                                                PointerSliceAnalyzer sliceAnalyzer) {
-        return overflowPatcher.planGetsToRead(program, binary, site, sliceAnalyzer);
+    public PlanResult planReadClamp(Program program,
+                                    File binary,
+                                    org.awdp.helper.ReadCallLocator.CallSite site,
+                                    PointerSliceAnalyzer sliceAnalyzer) {
+        return from(overflowPatcher.planReadClampResult(program, binary, site, sliceAnalyzer));
     }
 
-    public StackOverflowAutoPatcher.PatchAttempt planScanfToRead(Program program,
-                                                                 File binary,
-                                                                 org.awdp.helper.ScanfCallLocator.CallSite site,
-                                                                 PointerSliceAnalyzer sliceAnalyzer) {
-        return overflowPatcher.planScanfToRead(program, binary, site, sliceAnalyzer);
+    public PlanResult planGetsToRead(Program program,
+                                     File binary,
+                                     GetsCallLocator.CallSite site,
+                                     PointerSliceAnalyzer sliceAnalyzer) {
+        return from(overflowPatcher.planGetsToReadResult(program, binary, site, sliceAnalyzer));
     }
 
-    public StackOverflowAutoPatcher.PatchAttempt planScanfWidthLimit(Program program,
-                                                                     File binary,
-                                                                     org.awdp.helper.ScanfCallLocator.CallSite site,
-                                                                     PointerSliceAnalyzer sliceAnalyzer) {
-        return overflowPatcher.planScanfWidthLimit(program, binary, site, sliceAnalyzer);
+    public PlanResult planScanfToRead(Program program,
+                                      File binary,
+                                      org.awdp.helper.ScanfCallLocator.CallSite site,
+                                      PointerSliceAnalyzer sliceAnalyzer) {
+        return from(overflowPatcher.planScanfToReadResult(program, binary, site, sliceAnalyzer));
     }
 
-    public StackOverflowAutoPatcher.PatchAttempt planMemcpyClampImm(Program program,
-                                                                    File binary,
-                                                                    ghidra.program.model.listing.Function function,
-                                                                    ghidra.program.model.pcode.HighFunction highFunction,
-                                                                    ghidra.program.model.pcode.PcodeOpAST callOp,
-                                                                    ghidra.program.model.address.Address callAddr,
-                                                                    PointerSliceAnalyzer sliceAnalyzer) {
-        return overflowPatcher.planMemcpyClampImm(program, binary, function, highFunction, callOp, callAddr, sliceAnalyzer);
+    public PlanResult planScanfWidthLimit(Program program,
+                                          File binary,
+                                          org.awdp.helper.ScanfCallLocator.CallSite site,
+                                          PointerSliceAnalyzer sliceAnalyzer) {
+        return from(overflowPatcher.planScanfWidthLimitResult(program, binary, site, sliceAnalyzer));
     }
 
-    public StackOverflowAutoPatcher.PatchAttempt planMemcpyClampLen(Program program,
-                                                                    File binary,
-                                                                    ghidra.program.model.listing.Function function,
-                                                                    ghidra.program.model.pcode.HighFunction highFunction,
-                                                                    ghidra.program.model.pcode.PcodeOpAST callOp,
-                                                                    ghidra.program.model.address.Address callAddr,
-                                                                    PointerSliceAnalyzer sliceAnalyzer) {
-        return overflowPatcher.planMemcpyClampLen(program, binary, function, highFunction, callOp, callAddr, sliceAnalyzer);
+    public PlanResult planMemcpyClampImm(Program program,
+                                         File binary,
+                                         ghidra.program.model.listing.Function function,
+                                         ghidra.program.model.pcode.HighFunction highFunction,
+                                         ghidra.program.model.pcode.PcodeOpAST callOp,
+                                         ghidra.program.model.address.Address callAddr,
+                                         PointerSliceAnalyzer sliceAnalyzer) {
+        return from(overflowPatcher.planMemcpyClampImmResult(program, binary, function, highFunction, callOp, callAddr, sliceAnalyzer));
     }
 
-    public StackOverflowAutoPatcher.PatchAttempt planStrcpyClampRepMovsb(Program program,
-                                                                         File binary,
-                                                                         ghidra.program.model.listing.Function function,
-                                                                         ghidra.program.model.pcode.HighFunction highFunction,
-                                                                         ghidra.program.model.pcode.PcodeOpAST callOp,
-                                                                         ghidra.program.model.address.Address callAddr,
-                                                                         PointerSliceAnalyzer sliceAnalyzer) {
-        return overflowPatcher.planStrcpyClampRepMovsb(program, binary, function, highFunction, callOp, callAddr, sliceAnalyzer);
+    public PlanResult planMemcpyClampLen(Program program,
+                                         File binary,
+                                         ghidra.program.model.listing.Function function,
+                                         ghidra.program.model.pcode.HighFunction highFunction,
+                                         ghidra.program.model.pcode.PcodeOpAST callOp,
+                                         ghidra.program.model.address.Address callAddr,
+                                         PointerSliceAnalyzer sliceAnalyzer) {
+        return from(overflowPatcher.planMemcpyClampLenResult(program, binary, function, highFunction, callOp, callAddr, sliceAnalyzer));
+    }
+
+    public PlanResult planStrcpyClampRepMovsb(Program program,
+                                              File binary,
+                                              ghidra.program.model.listing.Function function,
+                                              ghidra.program.model.pcode.HighFunction highFunction,
+                                              ghidra.program.model.pcode.PcodeOpAST callOp,
+                                              ghidra.program.model.address.Address callAddr,
+                                              PointerSliceAnalyzer sliceAnalyzer) {
+        return from(overflowPatcher.planStrcpyClampRepMovsbResult(program, binary, function, highFunction, callOp, callAddr, sliceAnalyzer));
     }
 
     public StackOverflowAutoPatcher.ReadSemantics analyzeReadSemantics(Program program,

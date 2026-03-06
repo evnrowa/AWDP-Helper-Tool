@@ -242,6 +242,16 @@ public final class StackOverflowAutoPatcher {
         return PatchAttempt.ok(plan, "STRCPY_CLAMP_REPMOVSB");
     }
 
+    public PatchAttemptResult planStrcpyClampRepMovsbResult(Program program,
+                                                            File originalElf,
+                                                            Function function,
+                                                            HighFunction highFunction,
+                                                            PcodeOpAST callOp,
+                                                            Address callAddr,
+                                                            PointerSliceAnalyzer sliceAnalyzer) {
+        return asResult(planStrcpyClampRepMovsb(program, originalElf, function, highFunction, callOp, callAddr, sliceAnalyzer));
+    }
+
     static final class PatchAttempt {
         final PatchPlan plan;
         final String reason;
@@ -258,6 +268,10 @@ public final class StackOverflowAutoPatcher {
         static PatchAttempt fail(String reason) {
             return new PatchAttempt(null, reason);
         }
+    }
+
+    private static PatchAttemptResult asResult(PatchAttempt attempt) {
+        return attempt != null ? PatchAttemptResult.of(attempt.plan, attempt.reason) : PatchAttemptResult.of(null, "patch_attempt_null");
     }
 
     public static final class ReadSemantics {
@@ -667,6 +681,13 @@ public final class StackOverflowAutoPatcher {
         return PatchAttempt.ok(plan, "READ_CLAMP_IMM");
     }
 
+    public PatchAttemptResult planReadClampResult(Program program,
+                                                  File originalElf,
+                                                  ReadCallLocator.CallSite site,
+                                                  PointerSliceAnalyzer sliceAnalyzer) {
+        return asResult(planReadClamp(program, originalElf, site, sliceAnalyzer));
+    }
+
     public PatchAttempt planGetsToRead(Program program,
                                        File originalElf,
                                        GetsCallLocator.CallSite site,
@@ -676,6 +697,13 @@ public final class StackOverflowAutoPatcher {
                 site != null ? site.highFunction : null,
                 site != null ? site.callOp : null,
                 site != null ? site.getAddress() : null, sliceAnalyzer, "gets", PatchPlan.Kind.GETS_TO_READ, true);
+    }
+
+    public PatchAttemptResult planGetsToReadResult(Program program,
+                                                   File originalElf,
+                                                   GetsCallLocator.CallSite site,
+                                                   PointerSliceAnalyzer sliceAnalyzer) {
+        return asResult(planGetsToRead(program, originalElf, site, sliceAnalyzer));
     }
 
     public PatchAttempt planScanfToRead(Program program,
@@ -715,6 +743,13 @@ public final class StackOverflowAutoPatcher {
             }
         }
         return attempt;
+    }
+
+    public PatchAttemptResult planScanfToReadResult(Program program,
+                                                    File originalElf,
+                                                    ScanfCallLocator.CallSite site,
+                                                    PointerSliceAnalyzer sliceAnalyzer) {
+        return asResult(planScanfToRead(program, originalElf, site, sliceAnalyzer));
     }
 
     public PatchAttempt planScanfWidthLimit(Program program,
@@ -916,6 +951,13 @@ public final class StackOverflowAutoPatcher {
         return PatchAttempt.ok(plan, "SCANF_WIDTH_LIMIT");
     }
 
+    public PatchAttemptResult planScanfWidthLimitResult(Program program,
+                                                        File originalElf,
+                                                        ScanfCallLocator.CallSite site,
+                                                        PointerSliceAnalyzer sliceAnalyzer) {
+        return asResult(planScanfWidthLimit(program, originalElf, site, sliceAnalyzer));
+    }
+
     /**
      * Plans a trampoline patch that clamps memcpy-like length (RDX) to the destination buffer size.
      *
@@ -1068,6 +1110,16 @@ public final class StackOverflowAutoPatcher {
                 0,
                 0);
         return PatchAttempt.ok(plan, "MEMCPY_CLAMP_LEN");
+    }
+
+    public PatchAttemptResult planMemcpyClampLenResult(Program program,
+                                                       File originalElf,
+                                                       Function function,
+                                                       HighFunction highFunction,
+                                                       PcodeOpAST callOp,
+                                                       Address callAddr,
+                                                       PointerSliceAnalyzer sliceAnalyzer) {
+        return asResult(planMemcpyClampLen(program, originalElf, function, highFunction, callOp, callAddr, sliceAnalyzer));
     }
 
     private PatchAttempt planSyscallRead(Program program,
@@ -1469,6 +1521,16 @@ public final class StackOverflowAutoPatcher {
             imm.immSize,
             0);
         return PatchAttempt.ok(plan, "MEMCPY_CLAMP_IMM");
+    }
+
+    public PatchAttemptResult planMemcpyClampImmResult(Program program,
+                                                       File originalElf,
+                                                       Function function,
+                                                       HighFunction highFunction,
+                                                       PcodeOpAST callOp,
+                                                       Address callAddr,
+                                                       PointerSliceAnalyzer sliceAnalyzer) {
+        return asResult(planMemcpyClampImm(program, originalElf, function, highFunction, callOp, callAddr, sliceAnalyzer));
     }
 
     private File applyTrampolineMemcpyClampLen(File originalElf, PatchPlan plan) throws IOException {

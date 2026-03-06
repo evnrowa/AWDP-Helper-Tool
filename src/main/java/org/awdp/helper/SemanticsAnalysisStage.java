@@ -52,8 +52,7 @@ public final class SemanticsAnalysisStage {
                             ? dp.eligibilityReason
                             : (dp.eligibilityLevel != null ? ("eligibility=" + dp.eligibilityLevel) : "not patchable");
                 } else {
-                    FreeCallAutoPatcher.PatchAttempt attempt =
-                            patchPlanningStage.planDanglingPointer(program, ctx.binary, site, finding.storageLocation);
+                    PatchPlanningStage.PlanResult attempt = patchPlanningStage.planDanglingPointer(program, ctx.binary, site, finding.storageLocation);
                     finding.patchPlan = attempt != null ? attempt.plan : null;
                     finding.patchRejectReason = (attempt != null && attempt.plan == null) ? attempt.reason : null;
                     if (attempt != null && attempt.plan != null) {
@@ -185,7 +184,7 @@ public final class SemanticsAnalysisStage {
                     : StorageLocation.unknown();
 
             StackOverflowAutoPatcher.ReadSemantics sem = patchPlanningStage.analyzeReadSemantics(program, site, sliceAnalyzer);
-            StackOverflowAutoPatcher.PatchAttempt attempt = patchPlanningStage.planReadClamp(program, ctx.binary, site, sliceAnalyzer);
+            PatchPlanningStage.PlanResult attempt = patchPlanningStage.planReadClamp(program, ctx.binary, site, sliceAnalyzer);
 
             ResultModel.ReadCheck check = new ResultModel.ReadCheck();
             check.function = fn;
@@ -323,7 +322,7 @@ public final class SemanticsAnalysisStage {
                     : StorageLocation.unknown();
 
             ResultModel.Finding finding = ResultModel.Finding.overflow(fn, ca, section, target, "GETS_TO_READ", bufLoc, null);
-            StackOverflowAutoPatcher.PatchAttempt attempt = patchPlanningStage.planGetsToRead(program, ctx.binary, site, sliceAnalyzer);
+            PatchPlanningStage.PlanResult attempt = patchPlanningStage.planGetsToRead(program, ctx.binary, site, sliceAnalyzer);
             finding.patchPlan = attempt != null ? attempt.plan : null;
             finding.patchRejectReason = attempt != null ? attempt.reason : null;
             if (finding.patchPlan != null) {
@@ -425,7 +424,7 @@ public final class SemanticsAnalysisStage {
                 continue;
             }
 
-            StackOverflowAutoPatcher.PatchAttempt attempt;
+            PatchPlanningStage.PlanResult attempt;
             if (fmtA.scansetSpec) {
                 attempt = patchPlanningStage.planScanfToRead(program, ctx.binary, site, sliceAnalyzer);
             } else {
@@ -507,7 +506,7 @@ public final class SemanticsAnalysisStage {
 
                     Long constLen = LenUserControlAnalyzer.tryEvalConstForMemcpyLen(site.callOp.getInput(3));
                     boolean isConstLen = constLen != null;
-                    StackOverflowAutoPatcher.PatchAttempt attempt = isConstLen
+                    PatchPlanningStage.PlanResult attempt = isConstLen
                             ? patchPlanningStage.planMemcpyClampImm(program, ctx.binary, site.function, site.highFunction, site.callOp, callAddr, sliceAnalyzer)
                             : patchPlanningStage.planMemcpyClampLen(program, ctx.binary, site.function, site.highFunction, site.callOp, callAddr, sliceAnalyzer);
 
