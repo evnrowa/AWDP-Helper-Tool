@@ -8,12 +8,21 @@ import java.util.List;
 
 /**
  * Compatibility facade for pipeline callsite discovery.
+ *
+ * @deprecated Use {@link org.awdp.helper.pipeline.CallsiteDiscoveryStage}.
  */
+@Deprecated(forRemoval = false)
 public final class CallsiteDiscoveryStage {
 
     private final org.awdp.helper.pipeline.CallsiteDiscoveryStage delegate =
             new org.awdp.helper.pipeline.CallsiteDiscoveryStage();
 
+    /**
+     * Compatibility DTO mirroring pipeline callsite discovery output.
+     *
+     * @deprecated Use {@link org.awdp.helper.pipeline.CallsiteDiscoveryStage.DiscoveredCallsites}.
+     */
+    @Deprecated(forRemoval = false)
     public static final class DiscoveredCallsites {
         public final List<FreeCallLocator.FreeCallSite> freeCalls;
         public final List<PrintfCallLocator.PrintfCallSite> printfCalls;

@@ -2,7 +2,10 @@ package org.awdp.helper;
 
 /**
  * Compatibility facade for pipeline semantics analysis.
+ *
+ * @deprecated Use {@link org.awdp.helper.pipeline.SemanticsAnalysisStage}.
  */
+@Deprecated(forRemoval = false)
 public final class SemanticsAnalysisStage {
 
     private final org.awdp.helper.pipeline.SemanticsAnalysisStage delegate;

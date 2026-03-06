@@ -6,7 +6,10 @@ import java.io.File;
 
 /**
  * Compatibility facade for pipeline patch planning.
+ *
+ * @deprecated Use {@link org.awdp.helper.pipeline.PatchPlanningStage}.
  */
+@Deprecated(forRemoval = false)
 public final class PatchPlanningStage {
 
     private final org.awdp.helper.pipeline.PatchPlanningStage delegate;
@@ -23,6 +26,12 @@ public final class PatchPlanningStage {
         return delegate;
     }
 
+    /**
+     * Compatibility DTO mirroring pipeline patch planning output.
+     *
+     * @deprecated Use {@link org.awdp.helper.pipeline.PatchPlanningStage.PlanResult}.
+     */
+    @Deprecated(forRemoval = false)
     public static final class PlanResult {
         public final PatchPlan plan;
         public final String reason;

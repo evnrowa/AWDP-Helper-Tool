@@ -57,3 +57,9 @@ bin\awdp-helper-tool.bat [args...]
 ```bash
 ./gradlew releaseZip -PghidraVersion=11.1.2
 ```
+
+## 开发迁移说明
+
+Stage 管线迁移说明见：
+
+- `docs/pipeline-stage-migration.md`
