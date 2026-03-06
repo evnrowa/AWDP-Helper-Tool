@@ -5,7 +5,8 @@
 build/
 bin/main/
 bin/test/
-config/
+config/*
+!config/root-package-baseline.txt
 ghidra/
 testfile/
 testfiles/
