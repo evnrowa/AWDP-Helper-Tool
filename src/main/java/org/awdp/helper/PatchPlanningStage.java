@@ -4,13 +4,24 @@ import ghidra.program.model.listing.Program;
 
 import java.io.File;
 
-
 /**
- * Stage 4: build patch candidates (PatchPlan) from analysis inputs.
- *
- * <p>This stage must not apply patches and must not change selector logic.
+ * Compatibility facade for pipeline patch planning.
  */
 public final class PatchPlanningStage {
+
+    private final org.awdp.helper.pipeline.PatchPlanningStage delegate;
+
+    public PatchPlanningStage() {
+        this(new org.awdp.helper.pipeline.PatchPlanningStage());
+    }
+
+    public PatchPlanningStage(org.awdp.helper.pipeline.PatchPlanningStage delegate) {
+        this.delegate = delegate;
+    }
+
+    org.awdp.helper.pipeline.PatchPlanningStage delegate() {
+        return delegate;
+    }
 
     public static final class PlanResult {
         public final PatchPlan plan;
@@ -26,52 +37,47 @@ public final class PatchPlanningStage {
         }
     }
 
-    private final FreeCallAutoPatcher freeCallPatcher = new FreeCallAutoPatcher();
-    private final PrintfAutoPatcher printfPatcher = new PrintfAutoPatcher();
-    private final StackOverflowAutoPatcher overflowPatcher = new StackOverflowAutoPatcher();
-    private final FormatStringDetector formatStringDetector = new FormatStringDetector();
-
-    private static PlanResult from(PatchAttemptResult result) {
-        return result != null ? PlanResult.of(result.plan, result.reason) : null;
+    private static PlanResult fromPipeline(org.awdp.helper.pipeline.PatchPlanningStage.PlanResult value) {
+        return value != null ? PlanResult.of(value.plan, value.reason) : null;
     }
 
     public PlanResult planDanglingPointer(Program program,
                                           File binary,
                                           FreeCallLocator.FreeCallSite site,
-                                          org.awdp.helper.StorageLocation storage) {
-        return from(freeCallPatcher.buildPatchResult(program, binary, site, storage));
+                                          StorageLocation storage) {
+        return fromPipeline(delegate.planDanglingPointer(program, binary, site, storage));
     }
 
     public PlanResult planPrintf(Program program, File binary, PrintfCallLocator.PrintfCallSite site) {
-        return from(printfPatcher.buildPatchResult(program, binary, site));
+        return fromPipeline(delegate.planPrintf(program, binary, site));
     }
 
     public PlanResult planReadClamp(Program program,
                                     File binary,
-                                    org.awdp.helper.ReadCallLocator.CallSite site,
+                                    ReadCallLocator.CallSite site,
                                     PointerSliceAnalyzer sliceAnalyzer) {
-        return from(overflowPatcher.planReadClampResult(program, binary, site, sliceAnalyzer));
+        return fromPipeline(delegate.planReadClamp(program, binary, site, sliceAnalyzer));
     }
 
     public PlanResult planGetsToRead(Program program,
                                      File binary,
                                      GetsCallLocator.CallSite site,
                                      PointerSliceAnalyzer sliceAnalyzer) {
-        return from(overflowPatcher.planGetsToReadResult(program, binary, site, sliceAnalyzer));
+        return fromPipeline(delegate.planGetsToRead(program, binary, site, sliceAnalyzer));
     }
 
     public PlanResult planScanfToRead(Program program,
                                       File binary,
-                                      org.awdp.helper.ScanfCallLocator.CallSite site,
+                                      ScanfCallLocator.CallSite site,
                                       PointerSliceAnalyzer sliceAnalyzer) {
-        return from(overflowPatcher.planScanfToReadResult(program, binary, site, sliceAnalyzer));
+        return fromPipeline(delegate.planScanfToRead(program, binary, site, sliceAnalyzer));
     }
 
     public PlanResult planScanfWidthLimit(Program program,
                                           File binary,
-                                          org.awdp.helper.ScanfCallLocator.CallSite site,
+                                          ScanfCallLocator.CallSite site,
                                           PointerSliceAnalyzer sliceAnalyzer) {
-        return from(overflowPatcher.planScanfWidthLimitResult(program, binary, site, sliceAnalyzer));
+        return fromPipeline(delegate.planScanfWidthLimit(program, binary, site, sliceAnalyzer));
     }
 
     public PlanResult planMemcpyClampImm(Program program,
@@ -81,7 +87,7 @@ public final class PatchPlanningStage {
                                          ghidra.program.model.pcode.PcodeOpAST callOp,
                                          ghidra.program.model.address.Address callAddr,
                                          PointerSliceAnalyzer sliceAnalyzer) {
-        return from(overflowPatcher.planMemcpyClampImmResult(program, binary, function, highFunction, callOp, callAddr, sliceAnalyzer));
+        return fromPipeline(delegate.planMemcpyClampImm(program, binary, function, highFunction, callOp, callAddr, sliceAnalyzer));
     }
 
     public PlanResult planMemcpyClampLen(Program program,
@@ -91,7 +97,7 @@ public final class PatchPlanningStage {
                                          ghidra.program.model.pcode.PcodeOpAST callOp,
                                          ghidra.program.model.address.Address callAddr,
                                          PointerSliceAnalyzer sliceAnalyzer) {
-        return from(overflowPatcher.planMemcpyClampLenResult(program, binary, function, highFunction, callOp, callAddr, sliceAnalyzer));
+        return fromPipeline(delegate.planMemcpyClampLen(program, binary, function, highFunction, callOp, callAddr, sliceAnalyzer));
     }
 
     public PlanResult planStrcpyClampRepMovsb(Program program,
@@ -101,18 +107,18 @@ public final class PatchPlanningStage {
                                               ghidra.program.model.pcode.PcodeOpAST callOp,
                                               ghidra.program.model.address.Address callAddr,
                                               PointerSliceAnalyzer sliceAnalyzer) {
-        return from(overflowPatcher.planStrcpyClampRepMovsbResult(program, binary, function, highFunction, callOp, callAddr, sliceAnalyzer));
+        return fromPipeline(delegate.planStrcpyClampRepMovsb(program, binary, function, highFunction, callOp, callAddr, sliceAnalyzer));
     }
 
     public StackOverflowAutoPatcher.ReadSemantics analyzeReadSemantics(Program program,
-                                                                       org.awdp.helper.ReadCallLocator.CallSite site,
+                                                                       ReadCallLocator.CallSite site,
                                                                        PointerSliceAnalyzer sliceAnalyzer) {
-        return overflowPatcher.analyzeReadSemantics(program, site, sliceAnalyzer);
+        return delegate.analyzeReadSemantics(program, site, sliceAnalyzer);
     }
 
     public FormatStringDetector.Assessment analyzeFormatString(Program program,
                                                                PointerSliceAnalyzer sliceAnalyzer,
                                                                PrintfCallLocator.PrintfCallSite site) {
-        return formatStringDetector.analyze(program, sliceAnalyzer, site);
+        return delegate.analyzeFormatString(program, sliceAnalyzer, site);
     }
 }

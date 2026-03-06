@@ -67,9 +67,9 @@ public class AnalysisRunner {
 
     public Result analyze(File binary, AddressStyle style) throws Exception {
         ProgramLoadStage loadStage = new ProgramLoadStage();
-        CallsiteDiscoveryStage discoveryStage = new CallsiteDiscoveryStage();
-        PatchPlanningStage planningStage = new PatchPlanningStage();
-        SemanticsAnalysisStage semanticsStage = new SemanticsAnalysisStage(planningStage);
+        org.awdp.helper.pipeline.CallsiteDiscoveryStage discoveryStage = new org.awdp.helper.pipeline.CallsiteDiscoveryStage();
+        org.awdp.helper.pipeline.PatchPlanningStage planningStage = new org.awdp.helper.pipeline.PatchPlanningStage();
+        org.awdp.helper.pipeline.SemanticsAnalysisStage semanticsStage = new org.awdp.helper.pipeline.SemanticsAnalysisStage(planningStage);
 
         final AnalysisInvariantHook invariantHook = DEBUG_INVARIANT ? new AnalysisInvariantChecker(binary) : null;
         final ResultModel invariantEmptyModel = DEBUG_INVARIANT ? new ResultModel() : null;
@@ -103,7 +103,8 @@ public class AnalysisRunner {
                 invariantHook.beforeStage("CallsiteDiscoveryStage", invariantEmptyModel);
             }
             ResultModel discoveryBefore = DEBUG_INVARIANT ? ResultModelShallowCopy.of(invariantEmptyModel) : null;
-            CallsiteDiscoveryStage.DiscoveredCallsites callsites = discoveryStage.discover(loaded.program, TaskMonitor.DUMMY);
+            org.awdp.helper.pipeline.CallsiteDiscoveryStage.DiscoveredCallsites callsites =
+                    discoveryStage.discover(loaded.program, TaskMonitor.DUMMY);
             if (DEBUG_INVARIANT) {
                 invariantHook.afterStage("CallsiteDiscoveryStage", discoveryBefore, invariantEmptyModel);
             }

@@ -1,17 +1,18 @@
 package org.awdp.helper;
 
 import ghidra.program.model.listing.Program;
-import ghidra.util.task.TaskMonitor;
 import ghidra.util.exception.CancelledException;
+import ghidra.util.task.TaskMonitor;
 
-import java.util.ArrayList;
 import java.util.List;
 
-
 /**
- * Stage 2: discover callsites.
+ * Compatibility facade for pipeline callsite discovery.
  */
 public final class CallsiteDiscoveryStage {
+
+    private final org.awdp.helper.pipeline.CallsiteDiscoveryStage delegate =
+            new org.awdp.helper.pipeline.CallsiteDiscoveryStage();
 
     public static final class DiscoveredCallsites {
         public final List<FreeCallLocator.FreeCallSite> freeCalls;
@@ -21,12 +22,12 @@ public final class CallsiteDiscoveryStage {
         public final List<ScanfCallLocator.CallSite> scanfCalls;
         public final List<MemcpyCallLocator.MemcpyCallSite> memcpyCalls;
 
-        DiscoveredCallsites(List<FreeCallLocator.FreeCallSite> freeCalls,
-                            List<PrintfCallLocator.PrintfCallSite> printfCalls,
-                            List<ReadCallLocator.CallSite> readCalls,
-                            List<GetsCallLocator.CallSite> getsCalls,
-                            List<ScanfCallLocator.CallSite> scanfCalls,
-                            List<MemcpyCallLocator.MemcpyCallSite> memcpyCalls) {
+        public DiscoveredCallsites(List<FreeCallLocator.FreeCallSite> freeCalls,
+                                   List<PrintfCallLocator.PrintfCallSite> printfCalls,
+                                   List<ReadCallLocator.CallSite> readCalls,
+                                   List<GetsCallLocator.CallSite> getsCalls,
+                                   List<ScanfCallLocator.CallSite> scanfCalls,
+                                   List<MemcpyCallLocator.MemcpyCallSite> memcpyCalls) {
             this.freeCalls = freeCalls;
             this.printfCalls = printfCalls;
             this.readCalls = readCalls;
@@ -36,48 +37,33 @@ public final class CallsiteDiscoveryStage {
         }
     }
 
+    static org.awdp.helper.pipeline.CallsiteDiscoveryStage.DiscoveredCallsites toPipeline(DiscoveredCallsites value) {
+        if (value == null) {
+            return null;
+        }
+        return new org.awdp.helper.pipeline.CallsiteDiscoveryStage.DiscoveredCallsites(
+                value.freeCalls,
+                value.printfCalls,
+                value.readCalls,
+                value.getsCalls,
+                value.scanfCalls,
+                value.memcpyCalls);
+    }
+
+    static DiscoveredCallsites fromPipeline(org.awdp.helper.pipeline.CallsiteDiscoveryStage.DiscoveredCallsites value) {
+        if (value == null) {
+            return null;
+        }
+        return new DiscoveredCallsites(
+                value.freeCalls,
+                value.printfCalls,
+                value.readCalls,
+                value.getsCalls,
+                value.scanfCalls,
+                value.memcpyCalls);
+    }
+
     public DiscoveredCallsites discover(Program program, TaskMonitor monitor) throws CancelledException {
-        if (monitor == null) {
-            monitor = TaskMonitor.DUMMY;
-        }
-
-        FreeCallLocator freeLocator = new FreeCallLocator(program);
-        PrintfCallLocator printfLocator = new PrintfCallLocator(program);
-        ReadCallLocator readLocator = new ReadCallLocator(program);
-        GetsCallLocator getsLocator = new GetsCallLocator(program);
-        ScanfCallLocator scanfLocator = new ScanfCallLocator(program);
-        MemcpyCallLocator memcpyLocator = new MemcpyCallLocator(program);
-
-        List<FreeCallLocator.FreeCallSite> free = new ArrayList<>();
-        for (FreeCallLocator.FreeCallSite s : freeLocator.findFreeCalls(monitor)) {
-            free.add(s);
-        }
-
-        List<PrintfCallLocator.PrintfCallSite> printf = new ArrayList<>();
-        for (PrintfCallLocator.PrintfCallSite s : printfLocator.findPrintfCalls(monitor)) {
-            printf.add(s);
-        }
-
-        List<ReadCallLocator.CallSite> read = new ArrayList<>();
-        for (ReadCallLocator.CallSite s : readLocator.findReadCalls(monitor)) {
-            read.add(s);
-        }
-
-        List<GetsCallLocator.CallSite> gets = new ArrayList<>();
-        for (GetsCallLocator.CallSite s : getsLocator.findGetsCalls(monitor)) {
-            gets.add(s);
-        }
-
-        List<ScanfCallLocator.CallSite> scanf = new ArrayList<>();
-        for (ScanfCallLocator.CallSite s : scanfLocator.findScanfCalls(monitor)) {
-            scanf.add(s);
-        }
-
-        List<MemcpyCallLocator.MemcpyCallSite> memcpy = new ArrayList<>();
-        for (MemcpyCallLocator.MemcpyCallSite s : memcpyLocator.findMemcpyLikeCalls(monitor)) {
-            memcpy.add(s);
-        }
-
-        return new DiscoveredCallsites(free, printf, read, gets, scanf, memcpy);
+        return fromPipeline(delegate.discover(program, monitor));
     }
 }
