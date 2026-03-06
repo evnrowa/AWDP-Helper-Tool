@@ -1,4 +1,6 @@
-package org.awdp.helper;
+package org.awdp.helper.ui;
+
+import org.awdp.helper.*;
 
 import java.awt.BorderLayout;
 import java.awt.Font;

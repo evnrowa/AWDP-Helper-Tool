@@ -1,4 +1,6 @@
-package org.awdp.helper;
+package org.awdp.helper.ui;
+
+import org.awdp.helper.*;
 
 import ghidra.program.model.address.Address;
 import ghidra.program.model.listing.Function;
@@ -226,11 +228,11 @@ public final class HeapRisksPanel extends JPanel {
             }
         }
         if (res == null) {
-            Integer lenIdx = hit.lenExpr != null ? LenUserControlAnalyzer.getParamIndex(hf, hit.lenExpr) : null;
+            Integer lenIdx = hit.lenExpr != null ? UiAnalysisFacade.getParamIndex(hf, hit.lenExpr) : null;
             Integer bufIdx = null;
             if (hit.dstExpr != null) {
-                var uDst = VarnodeFlowUtil.unwrapTransparent(hit.dstExpr, 2);
-                bufIdx = LenUserControlAnalyzer.getParamIndex(hf, uDst != null ? uDst : hit.dstExpr);
+                var uDst = UiAnalysisFacade.unwrapTransparent(hit.dstExpr, 2);
+                bufIdx = UiAnalysisFacade.getParamIndex(hf, uDst != null ? uDst : hit.dstExpr);
             }
             var req = new org.awdp.helper.solver.FullSolver.SolveRequest(
                     hf,
@@ -294,11 +296,10 @@ public final class HeapRisksPanel extends JPanel {
         Integer bufIdx = cs != null ? cs.wrapperBufParamIndex : null;
         Integer lenIdx = cs != null ? cs.wrapperLenParamIndex : null;
         if (bufIdx == null || lenIdx == null) {
-            InputWrapperResolver resolver = new InputWrapperResolver(wrapperFn.getProgram());
-            InputWrapperResolver.WrapperInfo wi = resolver.resolve(wrapperFn);
-            if (wi != null) {
-                bufIdx = bufIdx != null ? bufIdx : wi.bufParamIndex;
-                lenIdx = lenIdx != null ? lenIdx : wi.lenParamIndex;
+            UiAnalysisFacade.WrapperParams wp = UiAnalysisFacade.resolveWrapperParams(wrapperFn);
+            if (wp != null) {
+                bufIdx = bufIdx != null ? bufIdx : wp.bufParamIndex();
+                lenIdx = lenIdx != null ? lenIdx : wp.lenParamIndex();
             }
         }
         if (bufIdx == null || lenIdx == null) {

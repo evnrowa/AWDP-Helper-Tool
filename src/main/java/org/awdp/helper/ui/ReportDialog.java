@@ -1,4 +1,6 @@
-package org.awdp.helper;
+package org.awdp.helper.ui;
+
+import org.awdp.helper.*;
 
 import org.awdp.helper.report.PatchPresentation;
 
@@ -1061,25 +1063,25 @@ public class ReportDialog extends JDialog {
             return;
         }
         button.setEnabled(false);
-        javax.swing.SwingWorker<PatchResult, Void> worker = new javax.swing.SwingWorker<>() {
+        javax.swing.SwingWorker<UiPatchFacade.ApplyResult, Void> worker = new javax.swing.SwingWorker<>() {
             private List<PatchPlan> inputPlans;
-            private List<SelectedPatchPlan> decided;
+            private List<UiPatchFacade.DecisionView> decided;
 
             @Override
-            protected PatchResult doInBackground() throws Exception {
+            protected UiPatchFacade.ApplyResult doInBackground() throws Exception {
                 inputPlans = java.util.List.of(plan);
                 if (enableExplainUI) {
                     decided = safeSelectForExplain(binary, inputPlans);
                 }
-                return PatchApplier.apply(binary, plan);
+                return UiPatchFacade.apply(binary, plan);
             }
 
             @Override
             protected void done() {
                 button.setEnabled(true);
                 try {
-                    PatchResult r = get();
-                    if (r != null && r.outcome == PatchResult.Outcome.NOOP) {
+                    UiPatchFacade.ApplyResult r = get();
+                    if (r != null && r.noop) {
                         showNoopDialog(r, inputPlans, decided);
                         return;
                     }
@@ -1126,13 +1128,13 @@ public class ReportDialog extends JDialog {
         }
         patchSelectedButton.setEnabled(false);
 
-        javax.swing.SwingWorker<PatchResult, Void> worker = new javax.swing.SwingWorker<>() {
+        javax.swing.SwingWorker<UiPatchFacade.ApplyResult, Void> worker = new javax.swing.SwingWorker<>() {
             private int appliedCount;
             private java.util.List<PatchPlan> inputPlans;
-            private List<SelectedPatchPlan> decided;
+            private List<UiPatchFacade.DecisionView> decided;
 
             @Override
-            protected PatchResult doInBackground() throws Exception {
+            protected UiPatchFacade.ApplyResult doInBackground() throws Exception {
                 java.util.ArrayList<PatchPlan> plans = new java.util.ArrayList<>();
                 for (ResultModel.Finding f : selected) {
                     if (f == null || f.patchPlan == null) {
@@ -1146,7 +1148,7 @@ public class ReportDialog extends JDialog {
                     decided = safeSelectForExplain(binary, inputPlans);
                 }
 
-                PatchResult r = PatchApplier.applyAll(binary, plans);
+                UiPatchFacade.ApplyResult r = UiPatchFacade.applyAll(binary, plans);
                 appliedCount = r != null ? r.appliedCount : 0;
                 return r;
             }
@@ -1155,8 +1157,8 @@ public class ReportDialog extends JDialog {
             protected void done() {
                 updatePatchSelectedState();
                 try {
-                    PatchResult r = get();
-                    if (r != null && r.outcome == PatchResult.Outcome.NOOP) {
+                    UiPatchFacade.ApplyResult r = get();
+                    if (r != null && r.noop) {
                         showNoopDialog(r, inputPlans, decided);
                         return;
                     }
@@ -1197,7 +1199,7 @@ public class ReportDialog extends JDialog {
         worker.execute();
     }
 
-    private void showNoopDialog(PatchResult r, java.util.List<PatchPlan> inputPlans, List<SelectedPatchPlan> decided) {
+    private void showNoopDialog(UiPatchFacade.ApplyResult r, java.util.List<PatchPlan> inputPlans, List<UiPatchFacade.DecisionView> decided) {
         String message = formatNoopMessage(r);
         if (!enableExplainUI) {
             Object[] options = new Object[]{"OK", "Show rejected patches"};
@@ -1260,7 +1262,7 @@ public class ReportDialog extends JDialog {
         d.setVisible(true);
     }
 
-    private void showPatchCompleteDialog(File out, PatchResult r, java.util.List<PatchPlan> inputPlans, List<SelectedPatchPlan> decided) {
+    private void showPatchCompleteDialog(File out, UiPatchFacade.ApplyResult r, java.util.List<PatchPlan> inputPlans, List<UiPatchFacade.DecisionView> decided) {
         if (out == null) {
             return;
         }
@@ -1309,7 +1311,7 @@ public class ReportDialog extends JDialog {
         d.setVisible(true);
     }
 
-    private void addDecisionExplainBlocks(JPanel content, List<SelectedPatchPlan> decided) {
+    private void addDecisionExplainBlocks(JPanel content, List<UiPatchFacade.DecisionView> decided) {
         if (content == null) {
             return;
         }
@@ -1318,27 +1320,27 @@ public class ReportDialog extends JDialog {
             return;
         }
         content.add(buildMutedLine("Decision explain (debug-only):"));
-        for (SelectedPatchPlan sp : decided) {
-            if (sp == null || sp.decision == null) {
+        for (UiPatchFacade.DecisionView sp : decided) {
+            if (sp == null || sp.selectionStatus == null) {
                 continue;
             }
-            ExplainBundle b = ExplainBuilder.explainDecision(sp.decision);
+            ExplainBundle b = ExplainBuilder.explainDecision(sp);
             if (b == null || b.entries == null || b.entries.isEmpty()) {
-                System.err.println("[explain-ui][warn] decision explain empty: status=" + sp.decision.selectionStatus);
+                System.err.println("[explain-ui][warn] decision explain empty: status=" + sp.selectionStatus);
                 continue;
             }
             for (ExplainEntry e : b.entries) {
                 if (e == null || e.level == null) {
-                    System.err.println("[explain-ui][warn] decision explain missing level: status=" + sp.decision.selectionStatus);
+                    System.err.println("[explain-ui][warn] decision explain missing level: status=" + sp.selectionStatus);
                 }
             }
             content.add(new ExplainPanel(b));
         }
     }
 
-    private static List<SelectedPatchPlan> safeSelectForExplain(File currentElf, List<PatchPlan> plans) {
+    private static List<UiPatchFacade.DecisionView> safeSelectForExplain(File currentElf, List<PatchPlan> plans) {
         try {
-            return PatchPlanSelector.select(currentElf, plans, PatchPlanSelector.Options.fromSystemProperties());
+            return UiPatchFacade.selectForExplain(currentElf, plans);
         } catch (Throwable t) {
             System.err.println("[explain-ui][warn] selector failed for explain: " + t.getMessage());
             return null;
@@ -1373,7 +1375,7 @@ public class ReportDialog extends JDialog {
         d.setLayout(new BorderLayout(8, 8));
         d.setPreferredSize(new Dimension(860, 620));
 
-        String text = RejectedPatchPreview.buildReport(binary, inputPlans);
+        String text = UiPatchFacade.buildRejectedPayloadReport(binary, inputPlans);
         JTextArea area = new JTextArea(text);
         area.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
         area.setEditable(false);
@@ -1412,7 +1414,7 @@ public class ReportDialog extends JDialog {
         d.setLayout(new BorderLayout(8, 8));
         d.setPreferredSize(new Dimension(860, 620));
 
-        String text = RejectedPatchPreview.buildReport(patchedElf, inputPlans, RejectedPatchPreview.Mode.SELECTED_ONLY);
+        String text = UiPatchFacade.buildInjectedPayloadReport(patchedElf, inputPlans);
         JTextArea area = new JTextArea(text);
         area.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
         area.setEditable(false);
@@ -1438,7 +1440,7 @@ public class ReportDialog extends JDialog {
         d.setVisible(true);
     }
 
-    private static String formatNoopMessage(PatchResult r) {
+    private static String formatNoopMessage(UiPatchFacade.ApplyResult r) {
         StringBuilder sb = new StringBuilder();
         sb.append("All detected patch candidates were safely skipped.\n\n");
 

@@ -2,6 +2,9 @@ package org.awdp.helper;
 
 import ghidra.program.model.listing.Program;
 import ghidra.util.task.TaskMonitor;
+import org.awdp.helper.ui.ExplainBuilder;
+import org.awdp.helper.ui.ExplainBundle;
+import org.awdp.helper.ui.ExplainEntry;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -198,7 +201,16 @@ public final class PatchDebugRunner {
                 if (sp == null || sp.decision == null) {
                     continue;
                 }
-                ExplainBundle b = ExplainBuilder.explainDecision(sp.decision);
+                PatchDecision d = sp.decision;
+                UiPatchFacade.DecisionView view = new UiPatchFacade.DecisionView(
+                        sp.plan,
+                        d.selectionStatus,
+                        d.dropReason,
+                        d.dropDetail,
+                        d.estimatedCost,
+                        d.decisionEvidence,
+                        d.mergedFromCandidates);
+                ExplainBundle b = ExplainBuilder.explainDecision(view);
                 printExplainBundle("explain:decision", b);
             }
         }

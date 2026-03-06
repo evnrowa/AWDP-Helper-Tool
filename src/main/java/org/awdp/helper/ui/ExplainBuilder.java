@@ -1,4 +1,6 @@
-package org.awdp.helper;
+package org.awdp.helper.ui;
+
+import org.awdp.helper.*;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -57,7 +59,7 @@ public final class ExplainBuilder {
         return new ExplainBundle(entries);
     }
 
-    public static ExplainBundle explainDecision(PatchDecision decision) {
+    public static ExplainBundle explainDecision(UiPatchFacade.DecisionView decision) {
         if (decision == null) {
             return new ExplainBundle(null);
         }
@@ -101,7 +103,7 @@ public final class ExplainBuilder {
         return ExplainLevel.INFO;
     }
 
-    private static ExplainLevel pickDecisionLevel(PatchDecision decision) {
+    private static ExplainLevel pickDecisionLevel(UiPatchFacade.DecisionView decision) {
         if (decision.selectionStatus == PatchPlan.SelectionStatus.DROPPED_BY_BUDGET) {
             return ExplainLevel.CRITICAL;
         }
@@ -128,7 +130,7 @@ public final class ExplainBuilder {
         return "Finding";
     }
 
-    private static String buildDecisionTitle(PatchDecision decision) {
+    private static String buildDecisionTitle(UiPatchFacade.DecisionView decision) {
         if (decision.selectionStatus == PatchPlan.SelectionStatus.SELECTED) {
             return "Patch selected";
         }

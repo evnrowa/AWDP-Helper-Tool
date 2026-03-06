@@ -3,6 +3,8 @@
 
 .gradle/
 build/
+bin/main/
+bin/test/
 config/
 ghidra/
 testfile/
