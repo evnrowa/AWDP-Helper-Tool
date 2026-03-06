@@ -210,8 +210,8 @@ public final class MemcpyPatchRegressionHarness {
             Long constLen = LenUserControlAnalyzer.tryEvalConstForMemcpyLen(sink.getInput(3));
             boolean isConstLen = constLen != null && constLen > 0;
 
-            PatchPlanningStage patchPlanningStage = new PatchPlanningStage();
-            PatchPlanningStage.PlanResult attempt = isConstLen
+            org.awdp.helper.pipeline.PatchPlanningStage patchPlanningStage = new org.awdp.helper.pipeline.PatchPlanningStage();
+            org.awdp.helper.pipeline.PatchPlanningStage.PlanResult attempt = isConstLen
                     ? patchPlanningStage.planMemcpyClampImm(program, f, fn, hf, sink, callAt, sliceAnalyzer)
                     : patchPlanningStage.planMemcpyClampLen(program, f, fn, hf, sink, callAt, sliceAnalyzer);
             if (attempt == null || attempt.plan == null) {
