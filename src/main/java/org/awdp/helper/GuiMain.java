@@ -17,11 +17,11 @@ import java.util.List;
  * This class must NOT directly depend on Ghidra types. It locates the bundled
  * Ghidra installation directory next to the executable, builds an isolated
  * classloader containing Ghidra jars + this application, and then invokes the
- * real GUI main in {@code GuiMainApp}.
+ * real GUI main in {@code org.awdp.helper.ui.GuiMainApp}.
  */
 public final class GuiMain {
 
-    private static final String REAL_MAIN = "org.awdp.helper.GuiMainApp";
+    private static final String REAL_MAIN = "org.awdp.helper.ui.GuiMainApp";
 
     // Keep the loader alive for the lifetime of the process.
     // Do NOT close it right after invoking main(), because Swing initializes asynchronously.

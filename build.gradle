@@ -67,7 +67,7 @@ tasks.register('runGui', JavaExec) {
     group = 'application'
     description = 'Run the Swing GUI entry point'
     classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
-    mainClass = 'org.awdp.helper.GuiMainApp'
+    mainClass = 'org.awdp.helper.ui.GuiMainApp'
     // Forward -Ddangling.patch.debug=true from Gradle JVM to the app JVM.
     systemProperty 'dangling.patch.debug', System.getProperty('dangling.patch.debug', 'false')
     // Debug-only: enable Explain UI (P3.6). Default is false.

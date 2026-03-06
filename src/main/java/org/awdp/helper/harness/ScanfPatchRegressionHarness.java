@@ -1,6 +1,7 @@
 package org.awdp.helper.harness;
 
 import org.awdp.helper.*;
+import org.awdp.helper.report.JsonReportWriter;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;

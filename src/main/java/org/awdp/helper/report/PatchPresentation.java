@@ -1,4 +1,6 @@
-package org.awdp.helper;
+package org.awdp.helper.report;
+
+import org.awdp.helper.*;
 
 import ghidra.program.model.address.Address;
 import ghidra.program.model.lang.Register;
@@ -6,12 +8,12 @@ import ghidra.program.model.lang.Register;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
-final class PatchPresentation {
+public final class PatchPresentation {
 
     private PatchPresentation() {
     }
 
-    static String patchAction(StorageLocation storage, PatchPlan plan) {
+    public static String patchAction(StorageLocation storage, PatchPlan plan) {
         if (plan == null) {
             return "no patch plan";
         }
@@ -61,7 +63,7 @@ final class PatchPresentation {
         }
     }
 
-    static String patchDataSource(StorageLocation storage, PatchPlan plan) {
+    public static String patchDataSource(StorageLocation storage, PatchPlan plan) {
         if (plan == null) {
             return "";
         }
@@ -94,7 +96,7 @@ final class PatchPresentation {
         }
     }
 
-    static String tooltip(PatchPlan plan) {
+    public static String tooltip(PatchPlan plan) {
         if (plan == null) {
             return null;
         }
@@ -106,7 +108,7 @@ final class PatchPresentation {
                 "Jump: " + hook + " \u2192 " + shell + " \u2192 " + resume;
     }
 
-    static Map<String, Long> modeBreakdown(ResultModel model) {
+    public static Map<String, Long> modeBreakdown(ResultModel model) {
         Map<String, Long> out = new LinkedHashMap<>();
         if (model == null || model.getFindings() == null) {
             return out;
@@ -129,7 +131,7 @@ final class PatchPresentation {
         return out;
     }
 
-    static Map<String, Long> formatStringMatchModeBreakdown(ResultModel model) {
+    public static Map<String, Long> formatStringMatchModeBreakdown(ResultModel model) {
         Map<String, Long> out = new LinkedHashMap<>();
         if (model == null || model.getFindings() == null) {
             return out;
@@ -144,7 +146,7 @@ final class PatchPresentation {
         return out;
     }
 
-    static String humanRejectReason(String raw) {
+    public static String humanRejectReason(String raw) {
         if (raw == null || raw.isBlank()) {
             return "unknown";
         }

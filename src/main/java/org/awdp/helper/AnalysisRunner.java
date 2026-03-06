@@ -10,6 +10,7 @@ import ghidra.program.model.listing.Program;
 import ghidra.program.model.pcode.PcodeOpAST;
 import ghidra.program.model.pcode.Varnode;
 import ghidra.util.task.TaskMonitor;
+import org.awdp.helper.report.JsonReportWriter;
 
 /**
  * Thin wrapper around the existing CLI analyzer so the GUI can reuse it

@@ -5,6 +5,7 @@ import java.io.File;
 import ghidra.program.model.listing.Program;
 import ghidra.util.exception.CancelledException;
 import ghidra.util.task.TaskMonitor;
+import org.awdp.helper.report.JsonReportWriter;
 
 /**
  * CLI entry point. Usage:

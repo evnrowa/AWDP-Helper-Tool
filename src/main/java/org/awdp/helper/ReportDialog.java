@@ -1,5 +1,7 @@
 package org.awdp.helper;
 
+import org.awdp.helper.report.PatchPresentation;
+
 import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Dimension;
