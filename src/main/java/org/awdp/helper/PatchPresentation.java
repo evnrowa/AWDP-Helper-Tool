@@ -174,6 +174,7 @@ final class PatchPresentation {
         if (r.contains("base symbol rip disp32 out of range") || r.contains("rip disp32 out of range"))
             return "RIP-relative address is out of range";
         if (r.contains("cannot map hook address")) return "cannot map hook address to ELF file offset";
+        if (r.contains("report_only_obn")) return "off-by-null findings are report-only in current policy";
         // Fallback: normalize underscores if debugDecision-coded values are stored.
         return r.replace('_', ' ');
     }

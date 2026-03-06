@@ -6,9 +6,12 @@ import java.util.Optional;
 
 import org.awdp.helper.DisplayFormatter;
 import org.awdp.helper.MemoryRegionResolver;
+import org.awdp.helper.SrcTerminatorAnalyzer;
 import org.awdp.helper.ResultModel;
 import org.awdp.helper.StackCopyOverflowDetails;
 import org.awdp.helper.StackCopyOverflowDetails.LengthKind;
+import org.awdp.helper.StackCopyOverflowDetails.OverflowClass;
+import org.awdp.helper.StackCopyOverflowDetails.PatchPolicyHint;
 import org.awdp.helper.StackSlotKey;
 import org.awdp.helper.StorageLocation;
 import org.awdp.helper.PointerSliceAnalyzer;
@@ -29,12 +32,14 @@ public final class StackCopyOverflowAnalyzer {
     private final PointerSliceAnalyzer sliceAnalyzer;
     private final CopyLikeRegistry registry;
     private final MemoryRegionResolver regionResolver;
+    private final SrcTerminatorAnalyzer srcTerminatorAnalyzer;
 
     public StackCopyOverflowAnalyzer(Program program, PointerSliceAnalyzer sliceAnalyzer, CopyLikeRegistry registry) {
         this.program = program;
         this.sliceAnalyzer = sliceAnalyzer;
         this.registry = registry;
         this.regionResolver = new MemoryRegionResolver.StackLocalRegionResolver(program, sliceAnalyzer);
+        this.srcTerminatorAnalyzer = new SrcTerminatorAnalyzer(program, sliceAnalyzer);
     }
 
     public List<ResultModel.Finding> analyze(List<CallSite> callsites, DisplayFormatter formatter) {
@@ -76,6 +81,7 @@ public final class StackCopyOverflowAnalyzer {
 
             PcodeOpAST callOp = site.callOp();
             Varnode dstPtr = arg(callOp, builtin.argIndex(ArgRole.DEST));
+            Varnode srcVn = arg(callOp, builtin.argIndex(ArgRole.SRC));
             if (dstPtr == null) {
                 continue;
             }
@@ -107,8 +113,8 @@ public final class StackCopyOverflowAnalyzer {
 
             CopyOverflowContext ctx = new CopyOverflowContext(site, spec, destObj, lenRef);
 
-            Decision d = decide(ctx, lengthKind);
-            if (d == Decision.SKIP) {
+            DecisionResult d = decide(ctx, lengthKind, srcVn);
+            if (d == null || d.decision() == Decision.SKIP) {
                 continue;
             }
 
@@ -126,38 +132,96 @@ public final class StackCopyOverflowAnalyzer {
         SKIP
     }
 
-    private Decision decide(CopyOverflowContext ctx, LengthKind lengthKind) {
+    private record DecisionResult(Decision decision,
+                                  OverflowClass overflowClass,
+                                  PatchPolicyHint patchPolicyHint,
+                                  String proofHint) {
+    }
+
+    private DecisionResult decide(CopyOverflowContext ctx, LengthKind lengthKind, Varnode srcVn) {
         if (ctx == null || ctx.destObject == null) {
-            return Decision.SKIP;
+            return new DecisionResult(Decision.SKIP, OverflowClass.POTENTIAL_OOB, PatchPolicyHint.PATCH_ELIGIBLE, null);
         }
         long destSize = ctx.destObject.size;
         if (destSize <= 0) {
-            return Decision.SKIP;
+            return new DecisionResult(Decision.SKIP, OverflowClass.POTENTIAL_OOB, PatchPolicyHint.PATCH_ELIGIBLE, null);
         }
 
         if (lengthKind == LengthKind.UNBOUNDED) {
-            return Decision.CONFIRMED;
+            return assessUnbounded(ctx, srcVn);
         }
 
         if (ctx.length == null || ctx.length.isEmpty()) {
-            return Decision.SKIP;
+            return new DecisionResult(Decision.SKIP, OverflowClass.POTENTIAL_OOB, PatchPolicyHint.PATCH_ELIGIBLE, null);
         }
         ValueRef v = ctx.length.get();
         if (v instanceof ValueRef.Immediate imm) {
             // Spec (P1): simple immediate compare only.
             long len = imm.value();
-            return (len > destSize) ? Decision.CONFIRMED : Decision.SKIP;
+            return (len > destSize)
+                    ? new DecisionResult(Decision.CONFIRMED, OverflowClass.CONFIRMED_OOB_WRITE, PatchPolicyHint.PATCH_ELIGIBLE, "len_immediate_gt_dest")
+                    : new DecisionResult(Decision.SKIP, OverflowClass.POTENTIAL_OOB, PatchPolicyHint.PATCH_ELIGIBLE, null);
         }
         if (v instanceof ValueRef.Variable) {
-            return Decision.POSSIBLE;
+            return new DecisionResult(Decision.POSSIBLE, OverflowClass.POTENTIAL_OOB, PatchPolicyHint.PATCH_ELIGIBLE, "len_variable_unresolved");
         }
-        return Decision.SKIP;
+        return new DecisionResult(Decision.SKIP, OverflowClass.POTENTIAL_OOB, PatchPolicyHint.PATCH_ELIGIBLE, null);
+    }
+
+    private DecisionResult assessUnbounded(CopyOverflowContext ctx, Varnode srcVn) {
+        if (ctx == null || ctx.spec == null || ctx.destObject == null) {
+            return new DecisionResult(Decision.SKIP, OverflowClass.POTENTIAL_OOB, PatchPolicyHint.PATCH_ELIGIBLE, null);
+        }
+        String api = ctx.spec.name() != null ? ctx.spec.name().toLowerCase() : "";
+        long destSize = ctx.destObject.size;
+
+        // For strcpy, use firstNul(src) semantics.
+        if ("strcpy".equals(api)) {
+            SrcTerminatorAnalyzer.TerminatorFact tf = srcTerminatorAnalyzer.analyze(ctx.callSite, srcVn);
+            if (tf != null && tf.boundKind() == SrcTerminatorAnalyzer.BoundKind.EQUAL && tf.boundValue() != null) {
+                long firstNul = tf.boundValue();
+                if (firstNul == destSize) {
+                    return new DecisionResult(
+                            Decision.CONFIRMED,
+                            OverflowClass.CONFIRMED_OOB_NULL,
+                            PatchPolicyHint.REPORT_ONLY,
+                            tf.evidence());
+                }
+                if (firstNul > destSize) {
+                    return new DecisionResult(
+                            Decision.CONFIRMED,
+                            OverflowClass.CONFIRMED_OOB_WRITE,
+                            PatchPolicyHint.PATCH_ELIGIBLE,
+                            tf.evidence());
+                }
+                return new DecisionResult(Decision.SKIP, OverflowClass.POTENTIAL_OOB, PatchPolicyHint.PATCH_ELIGIBLE, tf.evidence());
+            }
+            if (tf != null && tf.boundKind() == SrcTerminatorAnalyzer.BoundKind.UPPER && tf.boundValue() != null) {
+                long ub = tf.boundValue();
+                if (ub < destSize) {
+                    return new DecisionResult(Decision.SKIP, OverflowClass.POTENTIAL_OOB, PatchPolicyHint.PATCH_ELIGIBLE, tf.evidence());
+                }
+                return new DecisionResult(Decision.POSSIBLE, OverflowClass.POTENTIAL_OOB, PatchPolicyHint.PATCH_ELIGIBLE, tf.evidence());
+            }
+            return new DecisionResult(Decision.POSSIBLE, OverflowClass.POTENTIAL_OOB,
+                    PatchPolicyHint.PATCH_ELIGIBLE,
+                    tf != null ? tf.evidence() : "strcpy_first_nul_unknown");
+        }
+
+        // Preserve legacy behavior for other truly unbounded APIs (e.g., gets).
+        return new DecisionResult(Decision.CONFIRMED, OverflowClass.CONFIRMED_OOB_WRITE,
+                PatchPolicyHint.PATCH_ELIGIBLE,
+                "unbounded_api");
     }
 
     private ResultModel.Finding buildFinding(CopyOverflowContext ctx,
                                             DisplayFormatter formatter,
                                             LengthKind lengthKind,
-                                            Decision decision) {
+                                            DecisionResult decisionResult) {
+        if (decisionResult == null) {
+            return null;
+        }
+        Decision decision = decisionResult.decision();
         CallSite site = ctx.callSite;
         CopyLikeSpec spec = ctx.spec;
         if (site == null || spec == null) {
@@ -192,7 +256,13 @@ public final class StackCopyOverflowAnalyzer {
         f.patchRejectReason = null;
 
         // typed-details (mandatory for this analyzer)
-        f.details = new StackCopyOverflowDetails(spec.name(), ctx.destObject.size, lengthKind);
+        f.details = new StackCopyOverflowDetails(
+                spec.name(),
+                ctx.destObject.size,
+                lengthKind,
+                decisionResult.overflowClass(),
+                decisionResult.proofHint(),
+                decisionResult.patchPolicyHint());
         Long writeSize = null;
         if (lengthKind == LengthKind.IMMEDIATE && ctx.length != null && ctx.length.isPresent()
                 && ctx.length.get() instanceof ValueRef.Immediate imm) {
@@ -202,10 +272,16 @@ public final class StackCopyOverflowAnalyzer {
 
         if (decision == Decision.CONFIRMED) {
             f.confidence = "CONFIRMED";
-            f.overflowReason = (lengthKind == LengthKind.UNBOUNDED) ? "unbounded_copy_to_stack" : "len_gt_stack_object";
+            if (decisionResult.overflowClass() == OverflowClass.CONFIRMED_OOB_NULL) {
+                f.overflowReason = "strcpy_off_by_null";
+            } else {
+                f.overflowReason = (lengthKind == LengthKind.UNBOUNDED) ? "unbounded_copy_to_stack" : "len_gt_stack_object";
+            }
         } else if (decision == Decision.POSSIBLE) {
             f.confidence = "POSSIBLE";
-            f.overflowReason = "len_unknown_or_variable";
+            f.overflowReason = (lengthKind == LengthKind.UNBOUNDED)
+                    ? "strcpy_unbounded_source_len_unknown"
+                    : "len_unknown_or_variable";
         }
         return f;
     }

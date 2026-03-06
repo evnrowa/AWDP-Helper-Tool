@@ -9,7 +9,7 @@ import java.util.List;
  * Smoke harness (fail-closed) for memcpy var-len user-control semantics.
  *
  * Contract:
- * - Semantics/report enhancement only (no patch apply, no selector).
+ * - POTENTIAL overflow must still produce a review-required memcpy patch plan.
  * - Default is silent on success.
  * - When len_user_controlled==YES and dst_size is known (>0), overflow_result must be POTENTIAL_OVERFLOW
  *   and a UI-visible risk_warning must be emitted.
@@ -99,6 +99,35 @@ public final class MemcpyLenUserControlSmokeHarness {
                     preview(json, 600));
         }
 
+        String findings = extractTopLevelArray(json, "findings");
+        if (findings == null) {
+            throw new IllegalStateException("missing findings\n" + preview(json, 600));
+        }
+        String memcpyFinding = findMemcpyStackOverflowFindingByCall(findings, callAddr);
+        if (memcpyFinding == null) {
+            throw new IllegalStateException("missing STACK_OVERFLOW finding for potential memcpy call=" + callAddr + "\n" +
+                    preview(json, 600));
+        }
+        String compactFinding = stripWhitespace(memcpyFinding);
+        if (!compactFinding.contains("\"patchable\":true")) {
+            throw new IllegalStateException("potential memcpy finding is not patchable\n" +
+                    "finding=" + preview(memcpyFinding, 600));
+        }
+        if (!(compactFinding.contains("\"mode\":\"MEMCPY_CLAMP_LEN\"") || compactFinding.contains("\"mode\":\"MEMCPY_CLAMP_IMM\""))) {
+            throw new IllegalStateException("potential memcpy finding missing MEMCPY_CLAMP_* patch mode\n" +
+                    "finding=" + preview(memcpyFinding, 600));
+        }
+        if (!compactFinding.contains("\"confidence\":\"try\"")) {
+            throw new IllegalStateException("potential memcpy finding must be review-required (confidence=try)\n" +
+                    "finding=" + preview(memcpyFinding, 600));
+        }
+        String findingLower = compactFinding.toLowerCase();
+        if (!(findingLower.contains("potential overflow risk only")
+                || findingLower.contains("potential overflow risk"))) {
+            throw new IllegalStateException("potential memcpy finding missing user-visible potential-risk warning\n" +
+                    "finding=" + preview(memcpyFinding, 600));
+        }
+
         if (debug) {
             System.out.println("[smoke] in=" + elf.getPath());
             System.out.println("[smoke] memcpy_check=" + summarizeMemcpyCheck(callAddr, lenExpr, dstSize, lenUc, overflow, evidenceSteps));
@@ -170,6 +199,27 @@ public final class MemcpyLenUserControlSmokeHarness {
                 " function=" + (fn != null ? fn : "unknown") +
                 " call=" + (call != null ? call : "unknown") +
                 " summary=\"" + (summary != null ? summary : "") + "\"";
+    }
+
+    private static String findMemcpyStackOverflowFindingByCall(String findingsArrayJson, String callAddr) {
+        List<String> objs = splitTopLevelObjects(findingsArrayJson);
+        for (String obj : objs) {
+            if (obj == null) {
+                continue;
+            }
+            String compact = stripWhitespace(obj);
+            if (!compact.contains("\"type\":\"STACK_OVERFLOW\"")) {
+                continue;
+            }
+            if (!compact.contains("\"match_mode\":\"MEMCPY_")) {
+                continue;
+            }
+            if (callAddr != null && !compact.contains("\"call_address\":\"" + callAddr + "\"")) {
+                continue;
+            }
+            return obj;
+        }
+        return null;
     }
 
     private static boolean envTruthy(String name) {

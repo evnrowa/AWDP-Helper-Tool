@@ -494,13 +494,15 @@ public final class SemanticsAnalysisStage {
                 model.addMemcpyCheck(check);
 
                 boolean confirmed = "CONFIRMED_RISK".equals(check.overflowResult) || "CONFIRMED_OVERFLOW".equals(check.overflowResult);
-                if (confirmed && check.dstStackVarSize != null && check.dstStackVarSize > 0) {
+                boolean potential = "POTENTIAL_OVERFLOW".equals(check.overflowResult);
+                boolean patchEligible = (confirmed || potential) && check.dstStackVarSize != null && check.dstStackVarSize > 0;
+                if (patchEligible) {
                     Address callAddr = site.getAddress();
-                        String section = resolveSectionName(program, callAddr);
+                    String section = resolveSectionName(program, callAddr);
                     String fn = formatter != null ? formatter.formatFunctionName(site.function) : site.function.getName();
                     String ca = formatter != null ? formatter.formatFreeAddress(callAddr)
                             : (callAddr != null ? ("0x" + Long.toHexString(callAddr.getOffset())) : "unknown");
-                        String target = resolveTargetName(program, site.callOp);
+                    String target = resolveTargetName(program, site.callOp);
                     StorageLocation dstLoc = sliceAnalyzer.resolveStorage(site.callOp.getInput(1), site.callOp);
 
                     Long constLen = LenUserControlAnalyzer.tryEvalConstForMemcpyLen(site.callOp.getInput(3));
@@ -517,12 +519,17 @@ public final class SemanticsAnalysisStage {
                         finding.bufSize = finding.patchPlan.bufSize;
                         finding.bufLocation = finding.patchPlan.bufLocation;
                         finding.bufSizeProof = null;
-                        finding.patchConfidence = "safe";
-                        finding.patchWarning = null;
+                        finding.patchConfidence = potential ? "try" : "safe";
+                        finding.patchWarning = potential
+                                ? "Potential overflow risk only: patch is provided in review-required mode."
+                                : null;
                         finding.overflowReason = isConstLen ? "memcpy_const_len_clamped_to_dst_size" : "memcpy_len_clamped_to_dst_size";
                     } else {
                         finding.bufSizeProof = "object";
-                        finding.overflowReason = "memcpy_confirmed_risk";
+                        finding.overflowReason = potential ? "memcpy_potential_overflow_risk" : "memcpy_confirmed_risk";
+                    }
+                    if (potential) {
+                        finding.risk = "MEDIUM";
                     }
 
                     // P2 typed-details (additive): keep legacy fields unchanged.
@@ -535,11 +542,14 @@ public final class SemanticsAnalysisStage {
                             memcpyDestSize > 0 ? memcpyDestSize : -1
                     );
                     applyStackOverflowRisk(finding, program, site.function, dstLoc, constLen);
+                    if (potential) {
+                        finding.risk = "MEDIUM";
+                    }
 
-                        // P3(V2) evidence (additive; not serialized; not used for logic).
-                        finding.confidence = "CONFIRMED";
-                        long memcpyCallOff = callAddr != null ? callAddr.getOffset() : -1L;
-                        finding.addEvidence(new CallsiteEvidence(target, memcpyCallOff,
+                    // P3(V2) evidence (additive; not serialized; not used for logic).
+                    finding.confidence = potential ? "POSSIBLE" : "CONFIRMED";
+                    long memcpyCallOff = callAddr != null ? callAddr.getOffset() : -1L;
+                    finding.addEvidence(new CallsiteEvidence(target, memcpyCallOff,
                             new EvidenceOrigin("instruction", memcpyCallOff, "memcpy callsite")));
                     model.addFinding(finding);
                 }
@@ -560,12 +570,20 @@ public final class SemanticsAnalysisStage {
                     if (f != null && f.details instanceof org.awdp.helper.StackCopyOverflowDetails sc) {
                         org.awdp.helper.GuardRelation g = guardAnalyzer.analyzeGuard(w);
                         if (g != null) {
-                            f.details = new org.awdp.helper.StackCopyOverflowDetails(sc.apiName, sc.destSize, sc.lengthKind, g);
+                            f.details = new org.awdp.helper.StackCopyOverflowDetails(
+                                    sc.apiName,
+                                    sc.destSize,
+                                    sc.lengthKind,
+                                    sc.overflowClass,
+                                    sc.proofHint,
+                                    sc.patchPolicyHint,
+                                    g);
+                            sc = (org.awdp.helper.StackCopyOverflowDetails) f.details;
                         }
 
                         // P6: add patch path for strcpy on x86_64 SysV Linux (additive only).
-                        // Policy: only plan when we have a deterministic, positive destination size and
-                        // the copy is unbounded (CONFIRMED_RISK semantics in this analyzer).
+                        // Policy: plan when we have deterministic destination size and unbounded strcpy.
+                        // Potential findings stay patchable but are marked review-required.
                         if (f.patchPlan == null
                                 && sc.destSize > 0
                                 && sc.lengthKind == org.awdp.helper.StackCopyOverflowDetails.LengthKind.UNBOUNDED
@@ -576,22 +594,39 @@ public final class SemanticsAnalysisStage {
                                 && w.callSite().caller() != null
                                 && w.callSite().highFunction() != null) {
                             try {
-                                var attempt = patchPlanningStage.planStrcpyClampRepMovsb(
-                                        program,
-                                        ctx.binary,
-                                        w.callSite().caller(),
-                                        w.callSite().highFunction(),
-                                        w.callSite().callOp(),
-                                        w.callSite().callAddress(),
-                                        sliceAnalyzer);
-                                f.patchPlan = attempt != null ? attempt.plan : null;
-                                f.patchRejectReason = (attempt != null && attempt.plan == null) ? attempt.reason : null;
-                                if (f.patchPlan != null) {
-                                    f.bufSize = f.patchPlan.bufSize;
-                                    f.bufLocation = f.patchPlan.bufLocation;
-                                    f.patchConfidence = "safe";
-                                    f.patchWarning = null;
-                                    f.overflowReason = "strcpy_clamped_to_dst_size";
+                                if (sc.patchPolicyHint == org.awdp.helper.StackCopyOverflowDetails.PatchPolicyHint.REPORT_ONLY) {
+                                    f.patchPlan = null;
+                                    f.patchRejectReason = "report_only_obn";
+                                    f.patchConfidence = null;
+                                    f.patchWarning = "Off-by-null findings are currently report-only.";
+                                    f.overflowReason = "strcpy_obn_report_only";
+                                } else {
+                                    var attempt = patchPlanningStage.planStrcpyClampRepMovsb(
+                                            program,
+                                            ctx.binary,
+                                            w.callSite().caller(),
+                                            w.callSite().highFunction(),
+                                            w.callSite().callOp(),
+                                            w.callSite().callAddress(),
+                                            sliceAnalyzer);
+                                    f.patchPlan = attempt != null ? attempt.plan : null;
+                                    f.patchRejectReason = (attempt != null && attempt.plan == null) ? attempt.reason : null;
+                                    if (f.patchPlan != null) {
+                                        boolean potential = sc.overflowClass == org.awdp.helper.StackCopyOverflowDetails.OverflowClass.POTENTIAL_OOB
+                                                || "POSSIBLE".equalsIgnoreCase(f.confidence);
+                                        f.bufSize = f.patchPlan.bufSize;
+                                        f.bufLocation = f.patchPlan.bufLocation;
+                                        f.patchConfidence = potential ? "try" : "safe";
+                                        f.patchWarning = potential
+                                                ? "Not Confirmed: potential overflow risk only."
+                                                : null;
+                                        if (potential) {
+                                            f.risk = "MEDIUM";
+                                            f.overflowReason = "strcpy_potential_risk_clamped_to_dst_size";
+                                        } else {
+                                            f.overflowReason = "strcpy_clamped_to_dst_size";
+                                        }
+                                    }
                                 }
                             } catch (Throwable ignored) {
                                 // best-effort; keep detection unaffected
@@ -724,7 +759,9 @@ public final class SemanticsAnalysisStage {
             if (!shouldWarn) {
                 continue;
             }
-            if (hasMemcpyFindingForCallAddress(model, mc.callAddress)) {
+            // Keep legacy dedupe for confirmed findings, but still allow POTENTIAL warnings
+            // even when a review-required patch candidate is present.
+            if (!potential && hasMemcpyFindingForCallAddress(model, mc.callAddress)) {
                 continue;
             }
             if (hasMemcpyRiskWarning(model, i)) {

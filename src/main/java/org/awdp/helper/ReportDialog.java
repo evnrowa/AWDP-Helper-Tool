@@ -105,7 +105,7 @@ public class ReportDialog extends JDialog {
         JPanel panel = new JPanel(new BorderLayout(6, 6));
         panel.setOpaque(false);
 
-        List<ResultModel.Finding> findings = model != null ? model.getFindings() : null;
+        List<ResultModel.Finding> findings = model != null ? filterVisibleFindings(model.getFindings()) : List.of();
 
         List<ResultModel.Finding> patchableFindings = new ArrayList<>();
         List<ResultModel.Finding> unpatchableFindings = new ArrayList<>();
@@ -154,7 +154,8 @@ public class ReportDialog extends JDialog {
                                          List<ResultModel.Finding> patchable,
                                          List<ResultModel.Finding> unpatchable,
                                          List<ResultModel.RiskWarning> warnings) {
-        int warningsCount = warnings != null ? warnings.size() : 0;
+        List<ResultModel.RiskWarning> visibleWarnings = filterVisibleWarnings(all, warnings);
+        int warningsCount = visibleWarnings.size();
         long highRiskFindings = all != null ? all.stream().filter(this::isHighRisk).count() : 0;
         int allCount = (all != null ? all.size() : 0) + warningsCount;
         int patchableCount = patchable != null ? patchable.size() : 0;
@@ -164,11 +165,85 @@ public class ReportDialog extends JDialog {
         JTabbedPane tabs = new JTabbedPane();
         tabs.setOpaque(false);
 
-        tabs.addTab("All Findings (" + allCount + ")", buildTabAll(all, warnings));
+        tabs.addTab("All Findings (" + allCount + ")", buildTabAll(all, visibleWarnings));
         tabs.addTab("Patchable (" + patchableCount + ")", buildTabPatchable(patchable));
-        tabs.addTab("High Risk (" + highRiskCount + ")", buildTabHighRisk(all, warnings));
+        tabs.addTab("High Risk (" + highRiskCount + ")", buildTabHighRisk(all, visibleWarnings));
         tabs.addTab("Unpatchable (" + unpatchableCount + ")", buildTabUnpatchable(unpatchable));
         return tabs;
+    }
+
+    private List<ResultModel.RiskWarning> filterVisibleWarnings(List<ResultModel.Finding> all,
+                                                               List<ResultModel.RiskWarning> warnings) {
+        if (warnings == null || warnings.isEmpty()) {
+            return List.of();
+        }
+        List<ResultModel.RiskWarning> out = new ArrayList<>();
+        for (ResultModel.RiskWarning w : warnings) {
+            if (w == null) {
+                continue;
+            }
+            // Potential memcpy risk already has a dedicated memcpy finding card;
+            // avoid rendering a second warning card for the same callsite.
+            if (isMemcpyPotentialWarning(w) && hasMemcpyFindingAtCall(all, w.callAddress)) {
+                continue;
+            }
+            out.add(w);
+        }
+        return out;
+    }
+
+    private List<ResultModel.Finding> filterVisibleFindings(List<ResultModel.Finding> findings) {
+        if (findings == null || findings.isEmpty()) {
+            return List.of();
+        }
+        List<ResultModel.Finding> out = new ArrayList<>();
+        for (ResultModel.Finding f : findings) {
+            if (f == null) {
+                continue;
+            }
+            if (isBenignNullifiedDanglingFinding(f)) {
+                continue;
+            }
+            out.add(f);
+        }
+        return out;
+    }
+
+    private boolean isBenignNullifiedDanglingFinding(ResultModel.Finding f) {
+        if (f == null || !"DANGLING_POINTER".equals(f.type)) {
+            return false;
+        }
+        DanglingPointerDetails dp = danglingDetailsOrNull(f);
+        String reason = dp != null ? dp.eligibilityReason : null;
+        if (reason != null && "already nullified".equalsIgnoreCase(reason.trim())) {
+            return true;
+        }
+        return f.nullified && !escapedForPresentation(f) && !f.danglingSlot;
+    }
+
+    private boolean isMemcpyPotentialWarning(ResultModel.RiskWarning w) {
+        return w != null && "MEMCPY_LEN_USER_CONTROLLED".equals(w.id);
+    }
+
+    private boolean hasMemcpyFindingAtCall(List<ResultModel.Finding> all, String callAddress) {
+        if (all == null || all.isEmpty() || callAddress == null) {
+            return false;
+        }
+        for (ResultModel.Finding f : all) {
+            if (f == null) {
+                continue;
+            }
+            if (!"STACK_OVERFLOW".equals(f.type)) {
+                continue;
+            }
+            if (f.callAddress == null || !callAddress.equals(f.callAddress)) {
+                continue;
+            }
+            if (f.matchMode != null && f.matchMode.startsWith("MEMCPY_")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private JPanel buildTabAll(List<ResultModel.Finding> all, List<ResultModel.RiskWarning> warnings) {
@@ -346,7 +421,18 @@ public class ReportDialog extends JDialog {
                     .append(f.patchWarning != null && !f.patchWarning.isBlank() ? f.patchWarning : "confidence != safe");
         }
         summary.setText(sbSummary.toString());
-        card.add(summary, BorderLayout.CENTER);
+        JPanel center = new JPanel();
+        center.setOpaque(false);
+        center.setLayout(new BoxLayout(center, BoxLayout.Y_AXIS));
+        center.add(summary);
+        if (isNotConfirmedMemcpyFinding(f)) {
+            JLabel notConfirmed = new JLabel("Not Confirmed");
+            notConfirmed.setForeground(new Color(196, 152, 0));
+            notConfirmed.setFont(notConfirmed.getFont().deriveFont(Font.BOLD, 12f));
+            notConfirmed.setBorder(new EmptyBorder(6, 0, 0, 0));
+            center.add(notConfirmed);
+        }
+        card.add(center, BorderLayout.CENTER);
 
         JPanel footer = new JPanel(new BorderLayout(6, 6));
         footer.setOpaque(false);
@@ -456,6 +542,22 @@ public class ReportDialog extends JDialog {
         return card;
     }
 
+    private boolean isNotConfirmedMemcpyFinding(ResultModel.Finding f) {
+        if (f == null) {
+            return false;
+        }
+        if (!"STACK_OVERFLOW".equals(f.type)) {
+            return false;
+        }
+        if (f.matchMode == null || !f.matchMode.startsWith("MEMCPY_")) {
+            return false;
+        }
+        if (f.patchConfidence == null || !"try".equalsIgnoreCase(f.patchConfidence.trim())) {
+            return false;
+        }
+        return f.patchWarning != null && !f.patchWarning.isBlank();
+    }
+
     private String buildPatchTechnicalDetails(ResultModel.Finding f, String mode, String source) {
         if (f == null) {
             return "";
@@ -558,6 +660,7 @@ public class ReportDialog extends JDialog {
 
     private JPanel buildRiskWarningCard(ResultModel.RiskWarning w) {
         boolean isMemcpy = w != null && "STACK_OVERFLOW_MEMCPY".equals(w.id);
+        boolean isMemcpyPotential = w != null && "MEMCPY_LEN_USER_CONTROLLED".equals(w.id);
         Color fill = isMemcpy ? new Color(255, 235, 235) : new Color(255, 245, 245);
         Color stroke = isMemcpy ? new Color(210, 90, 90) : new Color(230, 190, 190);
         CardPanel card = new CardPanel(14, fill, stroke);
@@ -567,6 +670,8 @@ public class ReportDialog extends JDialog {
         String headerText;
         if (isMemcpy) {
             headerText = "STACK_OVERFLOW_MEMCPY" + "  |  DANGER" + "  |  Not auto-patchable";
+        } else if (isMemcpyPotential) {
+            headerText = "MEMCPY_LEN_USER_CONTROLLED" + "  |  POTENTIAL" + "  |  Patch available (review required)";
         } else {
             headerText = (w.id != null ? w.id : "RISK_WARNING") +
                     "  |  Risk: " + (w.severity != null ? w.severity : "UNKNOWN") +
@@ -575,6 +680,8 @@ public class ReportDialog extends JDialog {
         JComponent header;
         if (isMemcpy) {
             header = buildRiskHeader("STACK_OVERFLOW_MEMCPY  |  DANGER", "HIGH", "  |  Not auto-patchable", null);
+        } else if (isMemcpyPotential) {
+            header = buildRiskHeader("MEMCPY_LEN_USER_CONTROLLED  |  POTENTIAL", "MEDIUM", "  |  Patch available (review required)", null);
         } else {
             String risk = w != null && w.severity != null ? w.severity : "UNKNOWN";
             String type = w != null && w.id != null ? w.id : "RISK_WARNING";
@@ -595,6 +702,8 @@ public class ReportDialog extends JDialog {
         summary.setFont(summary.getFont().deriveFont(Font.PLAIN, 12f));
         if (isMemcpy) {
             summary.setText("User-controlled length copied into a stack buffer. Exploitation likely. Manual fix required.");
+        } else if (isMemcpyPotential) {
+            summary.setText("Potential overflow only: length is user-controlled and may exceed destination size. Patch can be applied in review-required mode.");
         } else {
             summary.setText("Non-auto-patchable risk warning.");
         }
@@ -613,6 +722,13 @@ public class ReportDialog extends JDialog {
                     + "• Call address: " + (w.callAddress != null ? w.callAddress : "unknown") + "\n"
                     + "• Evidence: dest buffer size=" + dstSize + ", max observed/proved len=" + maxLen + "\n"
                     + "• Confidence: " + confidence);
+        } else if (isMemcpyPotential) {
+            details.setText("Technical details:\n"
+                    + "• Function: " + (w.function != null ? w.function : "unknown") + "\n"
+                    + "• Call address: " + (w.callAddress != null ? w.callAddress : "unknown") + "\n"
+                    + "• Evidence: dest buffer size=" + dstSize + ", max observed/proved len=" + maxLen + "\n"
+                    + "• Classification: potential overflow (not proven on all paths)\n"
+                    + "• Patch mode: available as TRY / review-required");
         } else {
             details.setText("Technical details:\n"
                     + "• Function: " + (w.function != null ? w.function : "unknown") + "\n"
@@ -1508,9 +1624,14 @@ public class ReportDialog extends JDialog {
     }
 
     private String formatReport(ResultModel model) {
+        if (model == null) {
+            return "";
+        }
+        List<ResultModel.Finding> visibleFindings = filterVisibleFindings(model.getFindings());
+        List<ResultModel.RiskWarning> visibleWarnings = filterVisibleWarnings(visibleFindings, model.getRiskWarnings());
         StringBuilder sb = new StringBuilder();
-        sb.append(formatFindings(model.getFindings()));
-        String risks = formatRiskWarnings(model.getRiskWarnings());
+        sb.append(formatFindings(visibleFindings));
+        String risks = formatRiskWarnings(visibleWarnings);
         if (!risks.isBlank()) {
             sb.append("\n").append(risks);
         }

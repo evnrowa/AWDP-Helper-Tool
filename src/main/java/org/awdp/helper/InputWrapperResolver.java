@@ -63,6 +63,40 @@ final class InputWrapperResolver {
         }
     }
 
+    /**
+     * Convert wrapper null-write semantics into a first-NUL bound when len is constant.
+     * Return null when no deterministic mapping exists.
+     */
+    static SrcTerminatorAnalyzer.TerminatorFact terminatorFactFromWrapper(WrapperInfo wi, long len) {
+        if (wi == null || len < 0) {
+            return null;
+        }
+        EvidenceQuality.Confidence q = wi.nullWriteQuality != null && wi.nullWriteQuality.confidence != null
+                ? wi.nullWriteQuality.confidence
+                : EvidenceQuality.Confidence.UNRESOLVED;
+        return switch (wi.nullWriteKind) {
+            case AT_LEN_MINUS1 -> new SrcTerminatorAnalyzer.TerminatorFact(
+                    SrcTerminatorAnalyzer.BoundKind.UPPER,
+                    Math.max(0L, len - 1L),
+                    q,
+                    SrcTerminatorAnalyzer.SourceKind.WRAPPER,
+                    "wrapper_nullwrite_at_len_minus1");
+            case AT_LEN -> new SrcTerminatorAnalyzer.TerminatorFact(
+                    SrcTerminatorAnalyzer.BoundKind.EQUAL,
+                    len,
+                    q,
+                    SrcTerminatorAnalyzer.SourceKind.WRAPPER,
+                    "wrapper_nullwrite_at_len");
+            case AT_LEN_PLUS1 -> new SrcTerminatorAnalyzer.TerminatorFact(
+                    SrcTerminatorAnalyzer.BoundKind.EQUAL,
+                    len + 1L,
+                    q,
+                    SrcTerminatorAnalyzer.SourceKind.WRAPPER,
+                    "wrapper_nullwrite_at_len_plus1");
+            default -> null;
+        };
+    }
+
     private final Program program;
     private final DecompInterface decomp;
     private final PointerSliceAnalyzer pointerSliceAnalyzer;

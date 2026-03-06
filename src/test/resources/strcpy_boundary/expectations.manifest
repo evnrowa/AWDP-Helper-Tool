@@ -1,0 +1,9 @@
+# format:
+#   <sample.c> | expect=<NONE|CONFIRMED_OOB_NULL|CONFIRMED_OOB_WRITE|POTENTIAL_OOB> | patch=<NONE|SAFE|TRY>
+
+read_len_eq_dst_memset0.c | expect=CONFIRMED_OOB_NULL | patch=NONE
+read_len_minus1_nullterm_safe.c | expect=NONE | patch=NONE
+fgets_size_plus1_to_dst_size.c | expect=POTENTIAL_OOB | patch=TRY
+scanf_width_eq_dst_size.c | expect=CONFIRMED_OOB_NULL | patch=NONE
+dst_size_plus1_safe.c | expect=NONE | patch=NONE
+size_zero_boundary.c | expect=NONE | patch=NONE

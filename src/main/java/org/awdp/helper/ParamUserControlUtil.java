@@ -45,6 +45,24 @@ final class ParamUserControlUtil {
     private final Map<Address, HighFunction> decompCache = new HashMap<>();
     private DecompInterface decomp;
 
+    /**
+     * Convenience helper for one-shot checks.
+     */
+    static boolean paramUserControl(Program program,
+                                    InputWrapperResolver wrapperResolver,
+                                    Function callee,
+                                    Integer paramIndex) {
+        if (program == null || callee == null || paramIndex == null || paramIndex < 0) {
+            return false;
+        }
+        ParamUserControlUtil util = new ParamUserControlUtil(program, wrapperResolver);
+        try {
+            return util.isUserControlled(callee, paramIndex);
+        } finally {
+            util.close();
+        }
+    }
+
     ParamUserControlUtil(Program program, InputWrapperResolver wrapperResolver) {
         this(program, wrapperResolver, DEFAULT_MAX_CALL_DEPTH, DEFAULT_MAX_CALLERS_PER_FN, DEFAULT_MAX_LOCAL_TRACE_DEPTH);
     }

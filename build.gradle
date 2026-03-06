@@ -46,6 +46,11 @@ tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8'
 }
 
+tasks.named('processResources') {
+    // Regression C samples are test assets only; never ship in distributables.
+    exclude 'strcpy_boundary/**'
+}
+
 tasks.withType(AbstractCopyTask).configureEach {
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
 }
@@ -463,6 +468,13 @@ tasks.register('runStrcpyPatchSmokeHarness', JavaExec) {
     mainClass = 'org.awdp.helper.StrcpyPatchSmokeHarness'
 }
 
+tasks.register('runStrcpyOverflowSemanticsHarness', JavaExec) {
+    group = 'verification'
+    description = 'Run StrcpyOverflowSemanticsHarness: strcpy confirmed/potential/off-by-null classification regression'
+    classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
+    mainClass = 'org.awdp.helper.StrcpyOverflowSemanticsHarness'
+}
+
 tasks.register('runMemcpyLenUserControlSmokeHarness', JavaExec) {
     group = 'verification'
     description = 'Run MemcpyLenUserControlSmokeHarness: memcpy var-len user-control semantics smoke test'
@@ -478,6 +490,7 @@ tasks.register('functionalCheck') {
     dependsOn tasks.named('runPatchIrMemcpySmokeHarness')
     dependsOn tasks.named('runMemcpyLenUserControlSmokeHarness')
     dependsOn tasks.named('runStrcpyPatchSmokeHarness')
+    dependsOn tasks.named('runStrcpyOverflowSemanticsHarness')
     dependsOn tasks.named('runCopyGuardRegressionHarness')
     dependsOn tasks.named('runDanglingSmokeHarness')
     dependsOn tasks.named('runHeapRegistrySmokeHarness')

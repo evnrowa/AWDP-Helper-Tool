@@ -326,6 +326,16 @@ public class JsonReportWriter {
             field(sb, "api_name", sc.apiName).append(",");
             sb.append("\"dest_size\":").append(sc.destSize).append(",");
             field(sb, "length_kind", sc.lengthKind != null ? sc.lengthKind.name() : "UNKNOWN");
+            sb.append(",");
+            field(sb, "overflow_class", sc.overflowClass != null ? sc.overflowClass.name() : "POTENTIAL_OOB");
+            if (sc.patchPolicyHint != null) {
+                sb.append(",");
+                field(sb, "patch_policy_hint", sc.patchPolicyHint.name());
+            }
+            if (sc.proofHint != null && !sc.proofHint.isBlank()) {
+                sb.append(",");
+                field(sb, "proof_hint", sc.proofHint);
+            }
             if (sc.guard != null) {
                 sb.append(",\"guard\":{");
                 field(sb, "guard_address", "0x" + Long.toHexString(sc.guard.guardAddress)).append(",");
