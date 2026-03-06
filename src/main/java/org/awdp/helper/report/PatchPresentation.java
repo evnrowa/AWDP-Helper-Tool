@@ -1,4 +1,5 @@
 package org.awdp.helper.report;
+import org.awdp.helper.model.ResultModel;
 
 import org.awdp.helper.*;
 

@@ -1,4 +1,5 @@
 package org.awdp.helper;
+import org.awdp.helper.model.Finding;
 
 import ghidra.program.model.address.Address;
 import ghidra.program.model.listing.Function;

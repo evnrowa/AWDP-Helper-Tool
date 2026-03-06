@@ -1,4 +1,6 @@
-package org.awdp.helper;
+package org.awdp.helper.evidence;
+
+import org.awdp.helper.Nullable;
 
 public final class HeuristicEvidence implements Evidence {
     public final String rule;

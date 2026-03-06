@@ -1,4 +1,6 @@
 package org.awdp.helper;
+import org.awdp.helper.FindingDetails;
+import org.awdp.helper.model.ResultModel;
 
 /**
  * P2/P4: Dangling pointer finding details (typed-details for ResultModel.Finding).

@@ -1,4 +1,5 @@
 package org.awdp.helper;
+import org.awdp.helper.FindingDetails;
 
 public final class StackOverflowDetails implements FindingDetails {
     public final String callKind;        // memcpy / read / gets / scanf

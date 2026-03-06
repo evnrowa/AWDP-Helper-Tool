@@ -1,7 +1,10 @@
-package org.awdp.helper;
+package org.awdp.helper.model;
+import org.awdp.helper.evidence.*;
 
 import ghidra.program.model.address.Address;
 import ghidra.program.model.listing.Function;
+import org.awdp.helper.evidence.EvidenceQuality;
+import org.awdp.helper.HeapRegistry;
 import org.awdp.helper.types.FindingType;
 import org.awdp.helper.types.Severity;
 

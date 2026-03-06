@@ -1,4 +1,6 @@
-package org.awdp.helper;
+package org.awdp.helper.evidence;
+
+import org.awdp.helper.Nullable;
 
 public final class DataFlowEvidence implements Evidence {
     public final String source; // read / gets / scanf / argv / env / unknown

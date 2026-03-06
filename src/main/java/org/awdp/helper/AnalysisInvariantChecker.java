@@ -1,4 +1,6 @@
 package org.awdp.helper;
+import org.awdp.helper.FindingDetails;
+import org.awdp.helper.model.ResultModel;
 
 import java.io.File;
 import java.util.HashSet;

@@ -1,4 +1,5 @@
 package org.awdp.helper;
+import org.awdp.helper.model.ResultModel;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;

@@ -1,6 +1,7 @@
 package org.awdp.helper.analysis;
+import org.awdp.helper.model.ResultModel;
 
-import org.awdp.helper.ResultModel;
+import org.awdp.helper.model.ResultModel;
 import org.awdp.helper.StackCopyOverflowDetails;
 
 import ghidra.program.model.pcode.Varnode;

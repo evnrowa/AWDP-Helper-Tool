@@ -1,4 +1,4 @@
-package org.awdp.helper;
+package org.awdp.helper.evidence;
 
 /** P3(V2): Hard caps to prevent evidence explosion. */
 public final class EvidenceLimits {

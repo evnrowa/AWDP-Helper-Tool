@@ -1,4 +1,5 @@
 package org.awdp.helper;
+import org.awdp.helper.FindingDetails;
 
 public final class PrintfDetails implements FindingDetails {
     public final String formatKind;    // %s / %n / unknown

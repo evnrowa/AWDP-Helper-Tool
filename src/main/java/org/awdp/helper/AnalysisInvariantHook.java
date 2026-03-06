@@ -1,4 +1,5 @@
 package org.awdp.helper;
+import org.awdp.helper.model.ResultModel;
 
 /**
  * Debug-only dynamic invariant hook for {@link AnalysisRunner}.

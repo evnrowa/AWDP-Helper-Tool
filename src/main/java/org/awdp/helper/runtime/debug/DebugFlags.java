@@ -1,4 +1,4 @@
-package org.awdp.helper;
+package org.awdp.helper.runtime.debug;
 
 /**
  * Central place for debug feature flags.

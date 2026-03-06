@@ -13,13 +13,10 @@ ArenaCostEstimate.java
 ArenaDoctor.java
 BinaryImage.java
 BinaryWriter.java
-BoundsEvidence.java
-BudgetEvidence.java
 Budgets.java
 CallLocatorUtils.java
 CallsiteClassifier.java
 CallsiteDiscoveryStage.java
-CallsiteEvidence.java
 CallsiteFact.java
 CanonicalApi.java
 ControlFlowAnalyzer.java
@@ -28,9 +25,6 @@ DanglingNullificationEligibility.java
 DanglingPointerAnalyzer.java
 DanglingPointerDetails.java
 DanglingUAFScanner.java
-DataFlowEvidence.java
-DebugFlags.java
-DebugGate.java
 DisplayFormatter.java
 DstInfo.java
 EhFrameAllocator.java
@@ -38,15 +32,7 @@ EhFramePatchArena.java
 EhFramePatchExecutor.java
 ElfBinary.java
 ElfUtil.java
-Evidence.java
-EvidenceChain.java
-EvidenceKind.java
-EvidenceLimits.java
-EvidenceOrigin.java
-EvidenceQuality.java
-EvidenceStep.java
 ExecutionContext.java
-Finding.java
 FindingDetails.java
 FormatStringDetector.java
 FreeCallAutoPatcher.java
@@ -72,7 +58,6 @@ HeapRegistryLayoutAnalyzer.java
 HeapRegistryLocalMatcher.java
 HeapRegistryRoleAnalyzer.java
 HeapSemanticClosureAnalyzer.java
-HeuristicEvidence.java
 IndexOrigin.java
 IndexTransform.java
 InputBufFact.java
@@ -117,9 +102,7 @@ ProgramLoadStage.java
 ProgramLoader.java
 PtrArraySidecarTable.java
 ReadCallLocator.java
-RejectReason.java
 RejectedPatchPreview.java
-ResultModel.java
 ResultModelShallowCopy.java
 ScanfCallLocator.java
 ScanfFormatParser.java

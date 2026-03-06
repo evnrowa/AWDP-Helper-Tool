@@ -1,4 +1,5 @@
 package org.awdp.helper.analysis;
+import org.awdp.helper.model.ResultModel;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -7,7 +8,7 @@ import java.util.Optional;
 import org.awdp.helper.DisplayFormatter;
 import org.awdp.helper.MemoryRegionResolver;
 import org.awdp.helper.SrcTerminatorAnalyzer;
-import org.awdp.helper.ResultModel;
+import org.awdp.helper.model.ResultModel;
 import org.awdp.helper.StackCopyOverflowDetails;
 import org.awdp.helper.StackCopyOverflowDetails.LengthKind;
 import org.awdp.helper.StackCopyOverflowDetails.OverflowClass;

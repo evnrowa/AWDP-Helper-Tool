@@ -1,11 +1,14 @@
-package org.awdp.helper;
+package org.awdp.helper.model;
+import org.awdp.helper.evidence.*;
+import org.awdp.helper.FindingDetails;
+
+import ghidra.program.model.address.Address;
+import ghidra.program.model.listing.Function;
+import org.awdp.helper.*;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-
-import ghidra.program.model.address.Address;
-import ghidra.program.model.listing.Function;
 
 public class ResultModel {
 

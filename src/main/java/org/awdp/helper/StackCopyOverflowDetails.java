@@ -1,4 +1,5 @@
 package org.awdp.helper;
+import org.awdp.helper.FindingDetails;
 
 /**
  * P1: typed-details for stack overflow risks caused by copy-like APIs.

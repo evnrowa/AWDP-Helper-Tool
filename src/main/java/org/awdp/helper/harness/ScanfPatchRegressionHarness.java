@@ -1,4 +1,5 @@
 package org.awdp.helper.harness;
+import org.awdp.helper.model.ResultModel;
 
 import org.awdp.helper.*;
 import org.awdp.helper.report.JsonReportWriter;

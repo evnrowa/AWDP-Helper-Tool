@@ -1,4 +1,8 @@
 package org.awdp.helper.report;
+import org.awdp.helper.evidence.*;
+import org.awdp.helper.runtime.debug.DebugFlags;
+import org.awdp.helper.FindingDetails;
+import org.awdp.helper.model.ResultModel;
 
 import org.awdp.helper.*;
 

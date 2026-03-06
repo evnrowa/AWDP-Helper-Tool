@@ -1,4 +1,5 @@
 package org.awdp.helper;
+import org.awdp.helper.runtime.debug.DebugGate;
 
 import ghidra.app.decompiler.DecompInterface;
 import ghidra.program.model.address.Address;

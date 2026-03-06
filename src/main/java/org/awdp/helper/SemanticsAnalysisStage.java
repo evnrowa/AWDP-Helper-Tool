@@ -1,4 +1,5 @@
 package org.awdp.helper;
+import org.awdp.helper.model.ResultModel;
 
 /**
  * Compatibility facade for pipeline semantics analysis.

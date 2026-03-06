@@ -1,4 +1,4 @@
-package org.awdp.helper;
+package org.awdp.helper.evidence;
 
 /**
  * Evidence quality for role/callsite matches.

@@ -1,5 +1,7 @@
 package org.awdp.helper;
 
+import org.awdp.helper.model.ResultModel;
+
 /**
  * Typed, extensible semantic payload for {@link ResultModel.Finding}.
  *

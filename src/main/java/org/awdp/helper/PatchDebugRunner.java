@@ -1,7 +1,9 @@
 package org.awdp.helper;
+import org.awdp.helper.evidence.*;
 
 import ghidra.program.model.listing.Program;
 import ghidra.util.task.TaskMonitor;
+import org.awdp.helper.model.ResultModel;
 import org.awdp.helper.ui.ExplainBuilder;
 import org.awdp.helper.ui.ExplainBundle;
 import org.awdp.helper.ui.ExplainEntry;

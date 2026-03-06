@@ -1,4 +1,6 @@
 package org.awdp.helper;
+import org.awdp.helper.evidence.*;
+import org.awdp.helper.model.RejectReason;
 
 /**
  * Immutable patch-stage decision for a {@link PatchPlan}.

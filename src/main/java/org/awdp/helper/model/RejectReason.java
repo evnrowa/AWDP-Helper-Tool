@@ -1,5 +1,6 @@
-package org.awdp.helper;
+package org.awdp.helper.model;
 
+import org.awdp.helper.Nullable;
 import org.awdp.helper.types.RejectCode;
 
 import java.util.LinkedHashMap;

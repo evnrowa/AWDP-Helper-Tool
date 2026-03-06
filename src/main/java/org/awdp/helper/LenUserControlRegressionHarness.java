@@ -1,4 +1,5 @@
 package org.awdp.helper;
+import org.awdp.helper.evidence.*;
 
 import ghidra.program.model.address.Address;
 import ghidra.program.model.listing.Function;
@@ -6,6 +7,7 @@ import ghidra.program.model.listing.Program;
 import ghidra.program.model.pcode.HighFunction;
 import ghidra.program.model.pcode.PcodeOpAST;
 import ghidra.program.model.pcode.Varnode;
+import org.awdp.helper.model.ResultModel;
 import org.awdp.helper.types.AddressStyle;
 
 import java.io.File;
