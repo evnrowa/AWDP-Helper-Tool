@@ -1,4 +1,6 @@
-package org.awdp.helper;
+package org.awdp.helper.harness;
+
+import org.awdp.helper.*;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;

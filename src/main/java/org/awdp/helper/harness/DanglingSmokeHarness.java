@@ -1,4 +1,6 @@
-package org.awdp.helper;
+package org.awdp.helper.harness;
+
+import org.awdp.helper.*;
 
 /**
  * DanglingSmokeHarness: Smoke test for P4 dangling pointer nullification upgrade.

@@ -380,7 +380,7 @@ tasks.register('runScanfPatchHarness', JavaExec) {
     group = 'verification'
     description = 'Run ScanfPatchRegressionHarness (set -Dawdp.harness.bin/-Dawdp.harness.expectBufSize)'
     classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
-    mainClass = 'org.awdp.helper.ScanfPatchRegressionHarness'
+    mainClass = 'org.awdp.helper.harness.ScanfPatchRegressionHarness'
 
     systemProperty 'awdp.harness.bin', System.getProperty('awdp.harness.bin', '')
     systemProperty 'awdp.harness.expectBufSize', System.getProperty('awdp.harness.expectBufSize', '')
@@ -406,7 +406,7 @@ tasks.register('runDanglingSmokeHarness', JavaExec) {
     group = 'verification'
     description = 'Run DanglingSmokeHarness: P4 smoke test for enhanced dangling pointer nullification (stride + storage + eligibility)'
     classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
-    mainClass = 'org.awdp.helper.DanglingSmokeHarness'
+    mainClass = 'org.awdp.helper.harness.DanglingSmokeHarness'
     
     // P4: Enhanced analysis components do not need external binaries for unit-level smoke tests
     // (they test FACT/DECISION layer logic directly)
@@ -416,28 +416,28 @@ tasks.register('runHeapRegistrySmokeHarness', JavaExec) {
     group = 'verification'
     description = 'Run HeapRegistrySmokeHarness: Step0/Step1 heap entry + HeapRegistry detection (static/dynamic/wrapper)'
     classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
-    mainClass = 'org.awdp.helper.HeapRegistrySmokeHarness'
+    mainClass = 'org.awdp.helper.harness.HeapRegistrySmokeHarness'
 }
 
 tasks.register('runHeapUnderflowWrapperSmokeHarness', JavaExec) {
     group = 'verification'
     description = 'Run HeapUnderflowWrapperSmokeHarness: wrapper len-guard underflow detection'
     classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
-    mainClass = 'org.awdp.helper.HeapUnderflowWrapperSmokeHarness'
+    mainClass = 'org.awdp.helper.harness.HeapUnderflowWrapperSmokeHarness'
 }
 
 tasks.register('runHeapObnWrapperSmokeHarness', JavaExec) {
     group = 'verification'
     description = 'Run HeapObnWrapperSmokeHarness: off-by-null wrapper detection with complex control flow'
     classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
-    mainClass = 'org.awdp.helper.HeapObnWrapperSmokeHarness'
+    mainClass = 'org.awdp.helper.harness.HeapObnWrapperSmokeHarness'
 }
 
 tasks.register('runPatchIrRouteSmokeHarness', JavaExec) {
     group = 'verification'
     description = 'Run PatchIrRouteSmokeHarness: Patch IR routing (arch detect) smoke test'
     classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
-    mainClass = 'org.awdp.helper.PatchIrRouteSmokeHarness'
+    mainClass = 'org.awdp.helper.harness.PatchIrRouteSmokeHarness'
 }
 
 tasks.register('runPatchIrMemcpySmokeHarness', JavaExec) {
@@ -458,7 +458,7 @@ tasks.register('runCopyGuardRegressionHarness', JavaExec) {
     group = 'verification'
     description = 'Run CopyGuardRegressionHarness: copy-like STACK_OVERFLOW guard semantics end-to-end regression'
     classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
-    mainClass = 'org.awdp.helper.CopyGuardRegressionHarness'
+    mainClass = 'org.awdp.helper.harness.CopyGuardRegressionHarness'
 }
 
 tasks.register('runStrcpyPatchSmokeHarness', JavaExec) {
@@ -472,14 +472,14 @@ tasks.register('runStrcpyOverflowSemanticsHarness', JavaExec) {
     group = 'verification'
     description = 'Run StrcpyOverflowSemanticsHarness: strcpy confirmed/potential/off-by-null classification regression'
     classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
-    mainClass = 'org.awdp.helper.StrcpyOverflowSemanticsHarness'
+    mainClass = 'org.awdp.helper.harness.StrcpyOverflowSemanticsHarness'
 }
 
 tasks.register('runMemcpyLenUserControlSmokeHarness', JavaExec) {
     group = 'verification'
     description = 'Run MemcpyLenUserControlSmokeHarness: memcpy var-len user-control semantics smoke test'
     classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
-    mainClass = 'org.awdp.helper.MemcpyLenUserControlSmokeHarness'
+    mainClass = 'org.awdp.helper.harness.MemcpyLenUserControlSmokeHarness'
 }
 
 tasks.register('functionalCheck') {
@@ -518,7 +518,7 @@ tasks.register('runAllHeapHolesHarness', JavaExec) {
     group = 'verification'
     description = 'Run AllHeapHolesHarness: compile all_heap_holes samples and verify expected heap findings'
     classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
-    mainClass = 'org.awdp.helper.AllHeapHolesHarness'
+    mainClass = 'org.awdp.helper.harness.AllHeapHolesHarness'
 }
 
 // Extra start scripts for the GUI entry point, so the release zip can be run without Gradle.
