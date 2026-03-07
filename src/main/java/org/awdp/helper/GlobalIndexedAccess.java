@@ -24,16 +24,16 @@ import ghidra.program.model.symbol.SymbolTable;
  *   <li>DYNAMIC_GLOBAL_PTR: resolves to a global pointer symbol (address of the pointer variable)</li>
  * </ul>
  */
-final class GlobalIndexedAccess {
+public final class GlobalIndexedAccess {
 
-    static final class Parsed {
-        final boolean isIndexed;
-        final long stride;
-        final HeapRegistry.BaseKind baseKind;
-        final Address baseAddress;
-        final String baseName;
-        final Varnode idxExpr;
-        final long displacement;
+    public static final class Parsed {
+        public final boolean isIndexed;
+        public final long stride;
+        public final HeapRegistry.BaseKind baseKind;
+        public final Address baseAddress;
+        public final String baseName;
+        public final Varnode idxExpr;
+        public final long displacement;
 
         Parsed(boolean isIndexed,
                long stride,
@@ -93,7 +93,7 @@ final class GlobalIndexedAccess {
         }
     }
 
-    static Parsed parse(Program program, Varnode addrVn) {
+    public static Parsed parse(Program program, Varnode addrVn) {
         if (program == null || addrVn == null) {
             return null;
         }

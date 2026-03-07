@@ -1,4 +1,5 @@
 package org.awdp.helper.ui;
+import org.awdp.helper.analysis.heap.PointeeLayoutGuess;
 import org.awdp.helper.evidence.*;
 
 import org.awdp.helper.*;
@@ -93,6 +94,7 @@ public final class HeapFactsPanel extends JPanel {
         List<FunctionRoleFacts> functionFacts = ctx.getHeapFunctionRoleFacts();
         List<GuardFacts> guardFacts = ctx.getHeapGuardFacts();
         List<LayoutGuess> layoutGuesses = ctx.getHeapLayoutGuesses();
+        List<PointeeLayoutGuess> pointeeLayoutGuesses = ctx.getHeapPointeeLayoutGuesses();
         List<SemanticClosureResult> closureResults = ctx.getHeapClosureResults();
 
         Map<String, List<CallsiteFact>> callsitesByFn = new HashMap<>();
@@ -117,6 +119,14 @@ public final class HeapFactsPanel extends JPanel {
                 continue;
             }
             layoutByRegistry.put(registryKey(lg.registry), lg);
+        }
+
+        Map<String, PointeeLayoutGuess> pointeeLayoutByRegistry = new HashMap<>();
+        for (PointeeLayoutGuess lg : pointeeLayoutGuesses) {
+            if (lg == null || lg.registry == null) {
+                continue;
+            }
+            pointeeLayoutByRegistry.put(registryKey(lg.registry), lg);
         }
 
         Map<String, SemanticClosureResult> closureByRegistry = new HashMap<>();
@@ -144,11 +154,12 @@ public final class HeapFactsPanel extends JPanel {
                 String regK = reg != null ? registryKey(reg) : "?";
                 GuardFacts gf = (reg != null) ? guardByFnRegistry.get(fnK + "|" + regK) : null;
                 LayoutGuess lg = (reg != null) ? layoutByRegistry.get(regK) : null;
+                PointeeLayoutGuess plg = (reg != null) ? pointeeLayoutByRegistry.get(regK) : null;
                 SemanticClosureResult cl = (reg != null) ? closureByRegistry.get(regK) : null;
 
                 CallsiteFact matchedCallsite = matchCallsiteForHit(hit, fnCallsites);
 
-                out.add(buildOne(hit, frf.fn, matchedCallsite, gf, lg, cl));
+                out.add(buildOne(hit, frf.fn, matchedCallsite, gf, lg, plg, cl));
             }
         }
 
@@ -204,9 +215,10 @@ public final class HeapFactsPanel extends JPanel {
         table.getColumnModel().getColumn(3).setPreferredWidth(120);  // Callsite
         table.getColumnModel().getColumn(4).setPreferredWidth(90);   // API
         table.getColumnModel().getColumn(5).setPreferredWidth(110);  // Registry
-        table.getColumnModel().getColumn(6).setPreferredWidth(260);  // Idx
-        table.getColumnModel().getColumn(7).setPreferredWidth(90);   // Loop
-        table.getColumnModel().getColumn(8).setPreferredWidth(90);   // Evidence
+        table.getColumnModel().getColumn(6).setPreferredWidth(220);  // Struct
+        table.getColumnModel().getColumn(7).setPreferredWidth(260);  // Idx
+        table.getColumnModel().getColumn(8).setPreferredWidth(90);   // Loop
+        table.getColumnModel().getColumn(9).setPreferredWidth(90);   // Evidence
     }
 
     private void configureDetails() {
@@ -291,6 +303,7 @@ public final class HeapFactsPanel extends JPanel {
         public final String callsite;
         public final String api;
         public final String registry;
+        public final String structPreview;
         public final String idx;
         public final String loop;
         public final String evidence;
@@ -302,6 +315,7 @@ public final class HeapFactsPanel extends JPanel {
                  String callsite,
                  String api,
                  String registry,
+                 String structPreview,
                  String idx,
                  String loop,
                  String evidence,
@@ -312,6 +326,7 @@ public final class HeapFactsPanel extends JPanel {
             this.callsite = callsite != null ? callsite : "";
             this.api = api != null ? api : "";
             this.registry = registry != null ? registry : "";
+            this.structPreview = structPreview != null ? structPreview : "";
             this.idx = idx != null ? idx : "";
             this.loop = loop != null ? loop : "";
             this.evidence = evidence != null ? evidence : "";
@@ -346,6 +361,7 @@ public final class HeapFactsPanel extends JPanel {
                 "Callsite",
                 "API",
                 "Registry",
+                "Struct",
                 "Idx",
                 "Loop",
                 "Evidence"
@@ -397,9 +413,10 @@ public final class HeapFactsPanel extends JPanel {
                 case 3 -> f.callsite;
                 case 4 -> f.api;
                 case 5 -> f.registry;
-                case 6 -> f.idx;
-                case 7 -> f.loop;
-                case 8 -> f.evidence;
+                case 6 -> f.structPreview;
+                case 7 -> f.idx;
+                case 8 -> f.loop;
+                case 9 -> f.evidence;
                 default -> "";
             };
         }
@@ -415,6 +432,7 @@ public final class HeapFactsPanel extends JPanel {
                                     CallsiteFact matchedCallsite,
                                     GuardFacts gf,
                                     LayoutGuess lg,
+                                    PointeeLayoutGuess plg,
                                     SemanticClosureResult cl) {
         String role = roleDisplay(hit);
         String fnDisplay = formatFunction(fn);
@@ -448,6 +466,7 @@ public final class HeapFactsPanel extends JPanel {
         }
 
         List<String> hints = deriveRiskHints(hit, gf, lg);
+        String structPreview = deriveStructPreview(hit.registry(), lg, plg);
 
         StringBuilder d = new StringBuilder();
         d.append("heap_fact\n");
@@ -473,6 +492,17 @@ public final class HeapFactsPanel extends JPanel {
         }
         if (lg != null) {
             d.append("\n-- layoutGuess --\n").append(lg.toString()).append("\n");
+            String inferredStruct = renderInferredStruct(lg, hit.registry());
+            if (!inferredStruct.isBlank()) {
+                d.append("\n-- inferredStruct --\n").append(inferredStruct);
+            }
+        }
+        if (plg != null) {
+            d.append("\n-- pointeeLayoutGuess --\n").append(plg.toString()).append("\n");
+            String inferredPointeeStruct = renderPointeeStruct(plg);
+            if (!inferredPointeeStruct.isBlank()) {
+                d.append("\n-- inferredPointeeStruct --\n").append(inferredPointeeStruct);
+            }
         }
         if (cl != null) {
             d.append("\n-- closure --\n");
@@ -489,7 +519,7 @@ public final class HeapFactsPanel extends JPanel {
             }
         }
 
-        return new HeapFact(role, fnDisplay, callsite, api, registry, idx, loop, evidence, hints, d.toString());
+        return new HeapFact(role, fnDisplay, callsite, api, registry, structPreview, idx, loop, evidence, hints, d.toString());
     }
 
     private static String formatFunction(ghidra.program.model.listing.Function fn) {
@@ -551,6 +581,204 @@ public final class HeapFactsPanel extends JPanel {
             return sh.outputApi != null ? sh.outputApi.name().toLowerCase() : "output";
         }
         return "";
+    }
+
+    private static String renderInferredStruct(LayoutGuess lg, HeapRegistry reg) {
+        if (lg == null || reg == null || !lg.isValid() || reg.entryKind != HeapRegistry.EntryKind.DESCRIPTOR_STRUCT) {
+            return "";
+        }
+
+        List<InferredField> fields = new ArrayList<>();
+        fields.add(new InferredField(lg.ptrOffset.absoluteOffset, "void *", "ptr", "guessed pointer field"));
+        if (lg.sizeOffset != null) {
+            fields.add(new InferredField(lg.sizeOffset.absoluteOffset, "size_t", "size",
+                    "guessed length field; consistency=" + lg.sizeConsistency));
+        }
+        if (lg.usedOffset != null) {
+            fields.add(new InferredField(lg.usedOffset.absoluteOffset, "uint8_t", "used",
+                    "guessed flag field; width uncertain"));
+        }
+        fields.sort(Comparator.comparingLong(f -> f.offset));
+
+        String structName = "guessed_" + sanitizeStructName(normalizeRegistryBaseName(reg.baseName)) + "_entry";
+        StringBuilder sb = new StringBuilder();
+        sb.append("kind: descriptor_struct\n");
+        sb.append("confidence: ").append(lg.confidence).append("\n");
+        sb.append("sizeConsistency: ").append(lg.sizeConsistency).append("\n\n");
+        sb.append("struct ").append(structName).append(" {\n");
+
+        long cursor = 0;
+        int padIndex = 0;
+        for (InferredField field : fields) {
+            long width = approximateFieldWidth(field.type);
+            if (field.offset > cursor) {
+                long pad = field.offset - cursor;
+                sb.append("    /* +0x").append(hex(cursor)).append(" */ ")
+                        .append("uint8_t pad_").append(padIndex++)
+                        .append("[0x").append(Long.toHexString(pad)).append("];\n");
+            }
+            sb.append("    /* +0x").append(hex(field.offset)).append(" */ ")
+                    .append(field.type).append(' ').append(field.name).append(';');
+            if (field.comment != null && !field.comment.isBlank()) {
+                sb.append("  /* ").append(field.comment).append(" */");
+            }
+            sb.append('\n');
+            cursor = Math.max(cursor, field.offset + width);
+        }
+        sb.append("};\n");
+        return sb.toString();
+    }
+
+    private static String renderPointeeStruct(PointeeLayoutGuess lg) {
+        if (lg == null || !lg.isValid() || lg.registry == null || lg.registry.entryKind != HeapRegistry.EntryKind.PTR_ARRAY) {
+            return "";
+        }
+
+        List<InferredField> fields = new ArrayList<>();
+        int ptrIndex = 0;
+        for (PointeeLayoutGuess.FieldGuess fg : lg.fields) {
+            if (fg == null) {
+                continue;
+            }
+            switch (fg.kind) {
+                case PTR -> {
+                    String name = ptrIndex == 0 ? "ptr" : "ptr_" + ptrIndex;
+                    ptrIndex++;
+                    fields.add(new InferredField(fg.absoluteOffset, "void *", name,
+                            "guessed pointee field; observations=" + fg.observations));
+                }
+                case SIZE -> fields.add(new InferredField(fg.absoluteOffset, "size_t", "size",
+                        "guessed length field; consistency=" + lg.sizeConsistency +
+                                ", observations=" + fg.observations));
+                case USED -> fields.add(new InferredField(fg.absoluteOffset, "uint8_t", "used",
+                        "guessed flag field; width uncertain, observations=" + fg.observations));
+            }
+        }
+        fields.sort(Comparator.comparingLong(f -> f.offset));
+        if (fields.isEmpty()) {
+            return "";
+        }
+
+        String structName = "guessed_" + sanitizeStructName(normalizeRegistryBaseName(lg.registry.baseName)) + "_pointee";
+        StringBuilder sb = new StringBuilder();
+        sb.append("kind: ptr_array_pointee\n");
+        sb.append("confidence: ").append(lg.confidence).append("\n");
+        sb.append("sizeConsistency: ").append(lg.sizeConsistency).append("\n");
+        if (lg.objectSize != null) {
+            sb.append("objectSize: 0x").append(Long.toHexString(lg.objectSize)).append("\n");
+        }
+        sb.append('\n');
+        sb.append("struct ").append(structName).append(" {\n");
+
+        long cursor = 0;
+        int padIndex = 0;
+        for (InferredField field : fields) {
+            long width = approximateFieldWidth(field.type);
+            if (field.offset > cursor) {
+                long pad = field.offset - cursor;
+                sb.append("    /* +0x").append(hex(cursor)).append(" */ ")
+                        .append("uint8_t pad_").append(padIndex++)
+                        .append("[0x").append(Long.toHexString(pad)).append("];\n");
+            }
+            sb.append("    /* +0x").append(hex(field.offset)).append(" */ ")
+                    .append(field.type).append(' ').append(field.name).append(';');
+            if (field.comment != null && !field.comment.isBlank()) {
+                sb.append("  /* ").append(field.comment).append(" */");
+            }
+            sb.append('\n');
+            cursor = Math.max(cursor, field.offset + width);
+        }
+        if (lg.objectSize != null && lg.objectSize > cursor) {
+            long pad = lg.objectSize - cursor;
+            sb.append("    /* +0x").append(hex(cursor)).append(" */ ")
+                    .append("uint8_t tail_pad[0x").append(Long.toHexString(pad)).append("];\n");
+        }
+        sb.append("};\n");
+        return sb.toString();
+    }
+
+    private static String deriveStructPreview(HeapRegistry reg, LayoutGuess lg, PointeeLayoutGuess plg) {
+        if (plg != null && reg != null && reg.entryKind == HeapRegistry.EntryKind.PTR_ARRAY && plg.fields != null && !plg.fields.isEmpty()) {
+            StringBuilder sb = new StringBuilder("pointee{");
+            boolean needComma = false;
+            if (plg.objectSize != null) {
+                sb.append("sz=0x").append(Long.toHexString(plg.objectSize));
+                needComma = true;
+            }
+            for (PointeeLayoutGuess.FieldGuess fg : plg.fields) {
+                if (fg == null) {
+                    continue;
+                }
+                if (needComma) {
+                    sb.append(", ");
+                }
+                sb.append("+0x").append(Long.toHexString(fg.absoluteOffset))
+                        .append(' ')
+                        .append(fg.kind.name().toLowerCase());
+                needComma = true;
+            }
+            sb.append('}');
+            return sb.toString();
+        }
+        if (lg != null && reg != null && reg.entryKind == HeapRegistry.EntryKind.DESCRIPTOR_STRUCT && lg.isValid()) {
+            StringBuilder sb = new StringBuilder("entry{");
+            sb.append("+0x").append(Long.toHexString(lg.ptrOffset.absoluteOffset)).append(" ptr");
+            if (lg.sizeOffset != null) {
+                sb.append(", +0x").append(Long.toHexString(lg.sizeOffset.absoluteOffset)).append(" size");
+            }
+            if (lg.usedOffset != null) {
+                sb.append(", +0x").append(Long.toHexString(lg.usedOffset.absoluteOffset)).append(" used");
+            }
+            sb.append('}');
+            return sb.toString();
+        }
+        return "";
+    }
+
+    private static long approximateFieldWidth(String type) {
+        if (type == null) {
+            return 1;
+        }
+        return switch (type) {
+            case "void *", "size_t" -> 8;
+            case "uint8_t" -> 1;
+            default -> 1;
+        };
+    }
+
+    private static String sanitizeStructName(String name) {
+        if (name == null || name.isBlank() || "?".equals(name)) {
+            return "heap";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < name.length(); i++) {
+            char ch = name.charAt(i);
+            if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                    (ch >= '0' && ch <= '9') || ch == '_') {
+                sb.append(ch);
+            } else {
+                sb.append('_');
+            }
+        }
+        return sb.isEmpty() ? "heap" : sb.toString();
+    }
+
+    private static String hex(long value) {
+        return Long.toHexString(value);
+    }
+
+    private static final class InferredField {
+        final long offset;
+        final String type;
+        final String name;
+        final String comment;
+
+        InferredField(long offset, String type, String name, String comment) {
+            this.offset = offset;
+            this.type = type;
+            this.name = name;
+            this.comment = comment;
+        }
     }
 
     private static CallsiteFact matchCallsiteForHit(FunctionRoleFacts.RoleHit hit, List<CallsiteFact> fnCallsites) {

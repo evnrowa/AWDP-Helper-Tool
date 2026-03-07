@@ -25,7 +25,9 @@ public final class HeapObjectContract {
     public final boolean sizeUserControlled;
     public final boolean sizeFromAlloc;
     public final boolean sizeFromDescriptorField;
+    public final boolean sizeFromPointeeField;
     public final boolean sizeFromSidecar;
+    public final PointeeFieldRelation pointeeFieldRelation;
     public final boolean reliable;
     public final String evidence;
 
@@ -37,7 +39,9 @@ public final class HeapObjectContract {
                               boolean sizeUserControlled,
                               boolean sizeFromAlloc,
                               boolean sizeFromDescriptorField,
+                              boolean sizeFromPointeeField,
                               boolean sizeFromSidecar,
+                              PointeeFieldRelation pointeeFieldRelation,
                               boolean reliable,
                               String evidence) {
         this.sinkKey = sinkKey;
@@ -51,7 +55,9 @@ public final class HeapObjectContract {
         this.sizeUserControlled = sizeUserControlled;
         this.sizeFromAlloc = sizeFromAlloc;
         this.sizeFromDescriptorField = sizeFromDescriptorField;
+        this.sizeFromPointeeField = sizeFromPointeeField;
         this.sizeFromSidecar = sizeFromSidecar;
+        this.pointeeFieldRelation = pointeeFieldRelation;
         this.reliable = reliable;
         this.evidence = evidence;
     }

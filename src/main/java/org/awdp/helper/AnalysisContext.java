@@ -1,4 +1,5 @@
 package org.awdp.helper;
+import org.awdp.helper.analysis.heap.PointeeLayoutGuess;
 import org.awdp.helper.evidence.*;
 import org.awdp.helper.model.Finding;
 import org.awdp.helper.runtime.debug.DebugGate;
@@ -40,6 +41,9 @@ public final class AnalysisContext {
 
     @SuppressWarnings("unused")
     private List<LayoutGuess> heapLayoutGuesses;
+
+    @SuppressWarnings("unused")
+    private List<PointeeLayoutGuess> heapPointeeLayoutGuesses;
 
     // Heap semantic closure results (analysis-only, not serialized)
     @SuppressWarnings("unused")
@@ -123,6 +127,15 @@ public final class AnalysisContext {
 
     /**
      * NOTE:
+     * Heap second-hop layout guesses are analysis-only.
+     * They must NOT affect legacy detectors, reports, or smoke harness outputs.
+     */
+    public void attachHeapPointeeLayoutGuesses(List<PointeeLayoutGuess> guesses) {
+        this.heapPointeeLayoutGuesses = guesses;
+    }
+
+    /**
+     * NOTE:
      * Heap semantic closure results are analysis-only.
      * They must NOT affect legacy detectors, reports, or outputs.
      */
@@ -184,6 +197,13 @@ public final class AnalysisContext {
 
     /**
      * Read-only access for GUI/inspection.
+     */
+    public List<PointeeLayoutGuess> getHeapPointeeLayoutGuesses() {
+        return heapPointeeLayoutGuesses != null ? List.copyOf(heapPointeeLayoutGuesses) : List.of();
+    }
+
+    /**
+     * Read-only access for GUI/inspection.
      *
      * <p>Returned list is a defensive snapshot and must not be mutated by callers.
      */
@@ -226,15 +246,17 @@ public final class AnalysisContext {
         }
         int guardsN = heapGuardFacts != null ? heapGuardFacts.size() : 0;
         int layoutsN = heapLayoutGuesses != null ? heapLayoutGuesses.size() : 0;
+        int pointeeLayoutsN = heapPointeeLayoutGuesses != null ? heapPointeeLayoutGuesses.size() : 0;
         int closureN = heapClosureResults != null ? heapClosureResults.size() : 0;
         int findingsN = heapFindings != null ? heapFindings.size() : 0;
         DebugGate.logf(key,
-                "summary callsites=%d functionFacts=%d hits=%d guards=%d layouts=%d closure=%d findings=%d",
+                "summary callsites=%d functionFacts=%d hits=%d guards=%d layouts=%d pointeeLayouts=%d closure=%d findings=%d",
                 callsitesN,
                 fnFactsN,
                 hitsN,
                 guardsN,
                 layoutsN,
+                pointeeLayoutsN,
                 closureN,
                 findingsN);
 
@@ -407,6 +429,35 @@ public final class AnalysisContext {
                             lg.usedOffset.absoluteOffset,
                             truncate(String.valueOf(lg.usedOffset.offsetChain), 120),
                             lg.confidence);
+                }
+            }
+        }
+
+        if (heapPointeeLayoutGuesses != null) {
+            for (PointeeLayoutGuess lg : heapPointeeLayoutGuesses) {
+                if (lg == null || lg.registry == null || lg.fields == null || lg.fields.isEmpty()) {
+                    continue;
+                }
+                HeapRegistry r = lg.registry;
+                DebugGate.logf(key,
+                        "pointee-layout registry=@%s base=%s stride=%d kind=%s size=%s confidence=%s sizeConsistency=%s",
+                        r.baseName != null ? r.baseName : "?",
+                        fmtAddr(r.baseAddress != null ? r.baseAddress.getOffset() : -1),
+                        r.entryStride,
+                        r.entryKind,
+                        lg.objectSize != null ? "0x" + Long.toHexString(lg.objectSize) : "?",
+                        lg.confidence,
+                        lg.sizeConsistency);
+                for (PointeeLayoutGuess.FieldGuess fg : lg.fields) {
+                    if (fg == null) {
+                        continue;
+                    }
+                    DebugGate.logf(key,
+                            "  field kind=%s absoluteOffset=%d offsetChain=%s observations=%d",
+                            fg.kind,
+                            fg.absoluteOffset,
+                            truncate(String.valueOf(fg.offsetChain), 120),
+                            fg.observations);
                 }
             }
         }

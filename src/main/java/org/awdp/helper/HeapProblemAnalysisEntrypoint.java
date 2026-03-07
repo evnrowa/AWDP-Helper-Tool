@@ -98,6 +98,7 @@ public final class HeapProblemAnalysisEntrypoint {
             List<FunctionRoleFacts> roleFacts = rr != null ? rr.functionRoleFacts : List.of();
             List<GuardFacts> guardFacts = List.of();
             List<LayoutGuess> layoutGuesses = List.of();
+            List<PointeeLayoutGuess> pointeeLayoutGuesses = List.of();
             List<SemanticClosureResult> closureResults = List.of();
             Map<HeapRegistry, HeapDanglingSlotEvidence.Summary> danglingSlotEv = Map.of();
             HeapContractBuilder.Result contractResult = HeapContractBuilder.Result.empty();
@@ -128,6 +129,11 @@ public final class HeapProblemAnalysisEntrypoint {
                 layoutGuesses = la.analyzeAll(roleFacts);
                 ctx.attachHeapLayoutGuesses(layoutGuesses);
 
+                // Step 5b: second-hop pointee layout guess for PTR_ARRAY registries (analysis-only)
+                HeapPointeeLayoutAnalyzer pla = new HeapPointeeLayoutAnalyzer(program, regs);
+                pointeeLayoutGuesses = pla.analyzeAll(roleFacts, rr != null ? rr.callsiteFacts : List.of());
+                ctx.attachHeapPointeeLayoutGuesses(pointeeLayoutGuesses);
+
                 // Step 6: Semantic closure + implicit guard (analysis-only, facts-only)
                 HeapSemanticClosureAnalyzer sca = new HeapSemanticClosureAnalyzer();
                 closureResults = sca.analyzeAll(regs, roleFacts, guardFacts, layoutGuesses);
@@ -153,8 +159,8 @@ public final class HeapProblemAnalysisEntrypoint {
                 }
 
                 // Step 6b: sink-level contracts / guards / proof (analysis-only)
-                HeapContractBuilder cb = new HeapContractBuilder();
-                contractResult = cb.analyzeAll(roleFacts);
+                HeapContractBuilder cb = new HeapContractBuilder(program);
+                contractResult = cb.analyzeAll(roleFacts, pointeeLayoutGuesses);
 
                 HeapSinkGuardAnalyzer sga = new HeapSinkGuardAnalyzer(program);
                 sinkGuardContracts = sga.analyzeAll(contractResult, guardFacts);

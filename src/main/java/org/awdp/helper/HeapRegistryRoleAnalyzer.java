@@ -1,5 +1,6 @@
 package org.awdp.helper;
 import org.awdp.helper.evidence.*;
+import org.awdp.helper.analysis.heap.PointeeFieldAccessResolver;
 import org.awdp.helper.runtime.debug.DebugGate;
 
 import ghidra.app.decompiler.DecompInterface;
@@ -65,6 +66,7 @@ public final class HeapRegistryRoleAnalyzer {
 	private final CallsiteClassifier classifier;
 	private final InputWrapperResolver inputWrapperResolver;
 	private final ParamUserControlUtil paramUserControlUtil;
+	private final PointeeFieldAccessResolver pointeeFieldResolver;
 
 	public HeapRegistryRoleAnalyzer(Program program, List<HeapRegistry> registries) {
 		this.program = program;
@@ -72,6 +74,7 @@ public final class HeapRegistryRoleAnalyzer {
 		this.classifier = new CallsiteClassifier(program);
 		this.inputWrapperResolver = program != null ? new InputWrapperResolver(program) : null;
 		this.paramUserControlUtil = program != null ? new ParamUserControlUtil(program, this.inputWrapperResolver) : null;
+		this.pointeeFieldResolver = program != null ? new PointeeFieldAccessResolver(program) : null;
 	}
 
 	public Result analyzeAll() {
@@ -375,6 +378,9 @@ public final class HeapRegistryRoleAnalyzer {
 				WriteMemArgs wa = rw.args;
 				if (wa != null && wa.dst != null) {
 					DerefMatch m = DerefMatch.match(program, fn, wa.dst, registries, 2, 2);
+					if (m == null) {
+						m = matchPointeeFieldDeref(fn, wa.dst);
+					}
 					if (dbg && m == null) {
 						DebugGate.logf("heap.facts", "write-miss fn=%s call@%s api=%s: dst did not match registry deref", fn.getName(), cs.callsite, cs.rawSymbol);
 						debugExplainDerefMiss(fn, cs, wa.dst, registries);
@@ -398,6 +404,9 @@ public final class HeapRegistryRoleAnalyzer {
 						continue;
 					}
 					DerefMatch m = DerefMatch.match(program, fn, src, registries, 2, 2);
+					if (m == null) {
+						m = matchPointeeFieldDeref(fn, src);
+					}
 					if (m != null) {
 						IndexOrigin idxOrigin = analyzeIdxOrigin(fn, hf, m.idxExpr, 2, idxInput, paramUserControlUtil);
 						IndexTransform idxTransform = VarnodeFlowUtil.analyzeIndexTransform(m.idxExpr, 2);
@@ -1646,6 +1655,22 @@ public final class HeapRegistryRoleAnalyzer {
 		return cs.args.get(idx);
 	}
 
+	private DerefMatch matchPointeeFieldDeref(Function fn, Varnode value) {
+		if (pointeeFieldResolver == null || fn == null || value == null || registries == null || registries.isEmpty()) {
+			return null;
+		}
+		for (HeapRegistry reg : registries) {
+			if (reg == null || reg.entryKind != HeapRegistry.EntryKind.PTR_ARRAY) {
+				continue;
+			}
+			PointeeFieldAccessResolver.ResolvedFieldAccess access = pointeeFieldResolver.resolvePtrField(fn, reg, value);
+			if (access != null && access.idxExpr != null) {
+				return new DerefMatch(reg, access.idxExpr, 2, EvidenceQuality.weak());
+			}
+		}
+		return null;
+	}
+
 	private static final class OutputArgs {
 		static List<Varnode> sources(CallsiteFact cs) {
 			if (cs == null) {
@@ -1737,7 +1762,7 @@ public final class HeapRegistryRoleAnalyzer {
 			// NOTE: do NOT use traceWithHardStops here; it treats LOAD as UNRESOLVED.
 			// Registry deref patterns are expressed via LOAD chains and must be matched.
 			Varnode cur = VarnodeFlowUtil.unwrapTransparent(value, maxCopyDepth);
-			return matchRec(program, fn, cur, registries, maxCopyDepth, maxDerefLevel, 0);
+			return matchRec(program, fn, cur, registries, maxCopyDepth, maxDerefLevel, 0, new HashSet<>());
 		}
 
 		private static DerefMatch matchRec(Program program,
@@ -1746,8 +1771,9 @@ public final class HeapRegistryRoleAnalyzer {
 										  List<HeapRegistry> registries,
 										  int maxCopyDepth,
 										  int maxDerefLevel,
-										  int seenLoads) {
-			if (cur == null || seenLoads > maxDerefLevel) {
+										  int seenLoads,
+										  Set<Varnode> seen) {
+			if (cur == null || seenLoads > maxDerefLevel || !seen.add(cur)) {
 				return null;
 			}
 			PcodeOp def = cur.getDef();
@@ -1755,15 +1781,15 @@ public final class HeapRegistryRoleAnalyzer {
 				return null;
 			}
 			int opc = def.getOpcode();
-			if (opc == PcodeOp.COPY || opc == PcodeOp.CAST || opc == PcodeOp.INT_ZEXT || opc == PcodeOp.INT_SEXT || opc == PcodeOp.SUBPIECE) {
-				return matchRec(program, fn, def.getInput(0), registries, maxCopyDepth - 1, maxDerefLevel, seenLoads);
+			if (opc == PcodeOp.COPY || opc == PcodeOp.CAST || opc == PcodeOp.INT_ZEXT || opc == PcodeOp.INT_SEXT || opc == PcodeOp.SUBPIECE || opc == PcodeOp.INDIRECT) {
+				return matchRec(program, fn, def.getInput(0), registries, maxCopyDepth - 1, maxDerefLevel, seenLoads, seen);
 			}
 			if (opc == PcodeOp.MULTIEQUAL) {
 				if (def.getNumInputs() > 2) {
 					return null;
 				}
 				for (int i = 0; i < def.getNumInputs(); i++) {
-					DerefMatch m = matchRec(program, fn, def.getInput(i), registries, maxCopyDepth - 1, maxDerefLevel, seenLoads);
+					DerefMatch m = matchRec(program, fn, def.getInput(i), registries, maxCopyDepth - 1, maxDerefLevel, seenLoads, new HashSet<>(seen));
 					if (m != null) {
 						// PHI makes it weaker.
 						return new DerefMatch(m.registry, m.idxExpr, m.derefLevel, EvidenceQuality.weak());
@@ -1781,7 +1807,7 @@ public final class HeapRegistryRoleAnalyzer {
 				if (seenLoads + 1 < maxDerefLevel) {
 					ParsedAddress pa = ParsedAddress.parse(program, addr, 8);
 					if (pa != null && pa.baseExpr != null) {
-						DerefMatch inner = matchRec(program, fn, pa.baseExpr, registries, maxCopyDepth - 1, maxDerefLevel, seenLoads + 1);
+						DerefMatch inner = matchRec(program, fn, pa.baseExpr, registries, maxCopyDepth - 1, maxDerefLevel, seenLoads + 1, seen);
 						if (inner != null) {
 							return new DerefMatch(inner.registry, inner.idxExpr, inner.derefLevel, EvidenceQuality.weak());
 						}

@@ -1,8 +1,12 @@
 package org.awdp.helper.analysis.heap;
 
-import org.awdp.helper.*;
+import org.awdp.helper.FunctionRoleFacts;
+import org.awdp.helper.HeapRegistry;
+import org.awdp.helper.HeapPtrArraySidecarAnalyzer;
+import org.awdp.helper.LayoutGuess;
 
 import ghidra.program.model.listing.Function;
+import ghidra.program.model.listing.Program;
 import ghidra.program.model.pcode.Varnode;
 
 import java.util.ArrayList;
@@ -17,6 +21,14 @@ import java.util.Map;
  */
 public final class HeapContractBuilder {
 
+    private final Program program;
+    private final PointeeFieldAccessResolver pointeeResolver;
+
+    public HeapContractBuilder(Program program) {
+        this.program = program;
+        this.pointeeResolver = program != null ? new PointeeFieldAccessResolver(program) : null;
+    }
+
     private static final class AllocSite {
         final Function function;
         final FunctionRoleFacts.AllocHit hit;
@@ -27,33 +39,56 @@ public final class HeapContractBuilder {
         }
     }
 
+    private static final class PointeeSource {
+        final Varnode sizeExpr;
+        final boolean reliable;
+        final PointeeFieldRelation relation;
+        final String evidence;
+
+        PointeeSource(Varnode sizeExpr, boolean reliable, PointeeFieldRelation relation, String evidence) {
+            this.sizeExpr = sizeExpr;
+            this.reliable = reliable;
+            this.relation = relation;
+            this.evidence = evidence;
+        }
+    }
+
     public static final class Result {
         public final Map<HeapSinkKey, HeapObjectContract> objectContracts;
         public final Map<HeapSinkKey, HeapWriteContract> writeContracts;
         public final Map<HeapSinkKey, HeapReadContract> readContracts;
+        public final Map<HeapSinkKey, PointeeFieldRelation> pointeeRelations;
 
         Result(Map<HeapSinkKey, HeapObjectContract> objectContracts,
                Map<HeapSinkKey, HeapWriteContract> writeContracts,
-               Map<HeapSinkKey, HeapReadContract> readContracts) {
+               Map<HeapSinkKey, HeapReadContract> readContracts,
+               Map<HeapSinkKey, PointeeFieldRelation> pointeeRelations) {
             this.objectContracts = objectContracts != null ? objectContracts : Map.of();
             this.writeContracts = writeContracts != null ? writeContracts : Map.of();
             this.readContracts = readContracts != null ? readContracts : Map.of();
+            this.pointeeRelations = pointeeRelations != null ? pointeeRelations : Map.of();
         }
 
         public static Result empty() {
-            return new Result(Map.of(), Map.of(), Map.of());
+            return new Result(Map.of(), Map.of(), Map.of(), Map.of());
         }
     }
 
     public Result analyzeAll(List<FunctionRoleFacts> roleFacts) {
+        return analyzeAll(roleFacts, List.of());
+    }
+
+    public Result analyzeAll(List<FunctionRoleFacts> roleFacts, List<PointeeLayoutGuess> pointeeGuesses) {
         if (roleFacts == null || roleFacts.isEmpty()) {
             return Result.empty();
         }
 
         Map<HeapRegistry, List<AllocSite>> allocByRegistry = indexAllocs(roleFacts);
+        Map<HeapRegistry, PointeeLayoutGuess> pointeeByRegistry = indexPointeeGuesses(pointeeGuesses);
         Map<HeapSinkKey, HeapObjectContract> objects = new LinkedHashMap<>();
         Map<HeapSinkKey, HeapWriteContract> writes = new LinkedHashMap<>();
         Map<HeapSinkKey, HeapReadContract> reads = new LinkedHashMap<>();
+        Map<HeapSinkKey, PointeeFieldRelation> relations = new LinkedHashMap<>();
 
         for (FunctionRoleFacts frf : roleFacts) {
             if (frf == null || frf.fn == null || frf.hits == null || frf.hits.isEmpty()) {
@@ -63,17 +98,27 @@ public final class HeapContractBuilder {
             for (FunctionRoleFacts.RoleHit hit : frf.hits) {
                 if (hit instanceof FunctionRoleFacts.EditHit eh) {
                     HeapSinkKey key = HeapSinkKey.forEdit(fn, eh);
-                    objects.put(key, buildObjectContract(key, eh.registry, eh.idxExpr, eh.dstExpr, allocByRegistry));
+                    HeapObjectContract object = buildObjectContract(key, fn, eh.registry, eh.idxExpr, eh.dstExpr, eh.lenExpr,
+                            allocByRegistry, pointeeByRegistry);
+                    objects.put(key, object);
+                    if (object != null && object.pointeeFieldRelation != null) {
+                        relations.put(key, object.pointeeFieldRelation);
+                    }
                     writes.put(key, buildWriteContract(key, eh));
                 } else if (hit instanceof FunctionRoleFacts.ShowHit sh) {
                     HeapSinkKey key = HeapSinkKey.forShow(fn, sh);
-                    objects.put(key, buildObjectContract(key, sh.registry, sh.idxExpr, sh.srcExpr, allocByRegistry));
+                    HeapObjectContract object = buildObjectContract(key, fn, sh.registry, sh.idxExpr, sh.srcExpr, sh.lenExpr,
+                            allocByRegistry, pointeeByRegistry);
+                    objects.put(key, object);
+                    if (object != null && object.pointeeFieldRelation != null) {
+                        relations.put(key, object.pointeeFieldRelation);
+                    }
                     reads.put(key, buildReadContract(key, sh));
                 }
             }
         }
 
-        return new Result(objects, writes, reads);
+        return new Result(objects, writes, reads, relations);
     }
 
     private static Map<HeapRegistry, List<AllocSite>> indexAllocs(List<FunctionRoleFacts> roleFacts) {
@@ -91,22 +136,47 @@ public final class HeapContractBuilder {
         return out;
     }
 
-    private static HeapObjectContract buildObjectContract(HeapSinkKey key,
-                                                          HeapRegistry registry,
-                                                          Varnode sinkIdxExpr,
-                                                          Varnode objectPtrExpr,
-                                                          Map<HeapRegistry, List<AllocSite>> allocByRegistry) {
+    private static Map<HeapRegistry, PointeeLayoutGuess> indexPointeeGuesses(List<PointeeLayoutGuess> pointeeGuesses) {
+        Map<HeapRegistry, PointeeLayoutGuess> out = new LinkedHashMap<>();
+        if (pointeeGuesses == null) {
+            return out;
+        }
+        for (PointeeLayoutGuess guess : pointeeGuesses) {
+            if (guess != null && guess.registry != null) {
+                out.put(guess.registry, guess);
+            }
+        }
+        return out;
+    }
+
+    private HeapObjectContract buildObjectContract(HeapSinkKey key,
+                                                   Function fn,
+                                                   HeapRegistry registry,
+                                                   Varnode sinkIdxExpr,
+                                                   Varnode objectPtrExpr,
+                                                   Varnode lenExpr,
+                                                   Map<HeapRegistry, List<AllocSite>> allocByRegistry,
+                                                   Map<HeapRegistry, PointeeLayoutGuess> pointeeByRegistry) {
         AllocSite allocSite = pickAllocHit(key, registry, sinkIdxExpr, allocByRegistry);
         FunctionRoleFacts.AllocHit alloc = allocSite != null ? allocSite.hit : null;
-        Varnode objectSizeExpr = alloc != null ? alloc.allocSizeExpr : null;
-        boolean fromAlloc = alloc != null && alloc.allocSizeExpr != null;
+        PointeeSource pointeeSource = derivePointeeSource(fn, registry, objectPtrExpr, lenExpr,
+                pointeeByRegistry != null ? pointeeByRegistry.get(registry) : null);
+
+        Varnode objectSizeExpr = pointeeSource != null && pointeeSource.sizeExpr != null
+                ? pointeeSource.sizeExpr
+                : (alloc != null ? alloc.allocSizeExpr : null);
+        boolean fromPointee = pointeeSource != null && pointeeSource.sizeExpr != null;
+        boolean fromAlloc = !fromPointee && alloc != null && alloc.allocSizeExpr != null;
         boolean fromSidecar = registry != null && registry.metadata != null &&
                 registry.metadata.containsKey(HeapPtrArraySidecarAnalyzer.META_SIZE_TABLE);
-        boolean reliable = fromAlloc;
+        boolean reliable = fromPointee ? pointeeSource.reliable : fromAlloc;
         Long objectMin = HeapContractSupport.minValue(objectSizeExpr);
         Long objectMax = HeapContractSupport.maxValue(objectSizeExpr);
+
         String evidence;
-        if (fromAlloc) {
+        if (fromPointee) {
+            evidence = pointeeSource.evidence;
+        } else if (fromAlloc) {
             evidence = allocSite != null && allocSite.function == key.function
                     ? "size_from_same_function_alloc"
                     : "size_from_registry_alloc_fallback";
@@ -115,18 +185,67 @@ public final class HeapContractBuilder {
         } else {
             evidence = "size_source_unknown";
         }
+
         return new HeapObjectContract(
                 key,
                 objectPtrExpr,
                 objectSizeExpr,
                 objectMin,
                 objectMax,
-                alloc != null && alloc.allocSizeUserControlled,
+                fromPointee || (alloc != null && alloc.allocSizeUserControlled),
                 fromAlloc,
                 false,
+                fromPointee,
                 fromSidecar,
+                pointeeSource != null ? pointeeSource.relation : null,
                 reliable,
                 evidence);
+    }
+
+    private PointeeSource derivePointeeSource(Function fn,
+                                              HeapRegistry registry,
+                                              Varnode objectPtrExpr,
+                                              Varnode lenExpr,
+                                              PointeeLayoutGuess guess) {
+        if (program == null || pointeeResolver == null || fn == null || registry == null || guess == null ||
+                registry.entryKind != HeapRegistry.EntryKind.PTR_ARRAY || !guess.isValid()) {
+            return null;
+        }
+        PointeeFieldAccessResolver.ResolvedFieldAccess ptrField = pointeeResolver.resolvePtrField(fn, registry, objectPtrExpr);
+        PointeeFieldAccessResolver.ResolvedFieldAccess sizeField = pointeeResolver.resolveSizeField(fn, registry, lenExpr);
+        if (ptrField == null || sizeField == null || sizeField.fieldExpr == null) {
+            return null;
+        }
+        if (findField(guess, PointeeLayoutGuess.FieldKind.PTR, ptrField.fieldOffset) == null ||
+                findField(guess, PointeeLayoutGuess.FieldKind.SIZE, sizeField.fieldOffset) == null) {
+            return null;
+        }
+        boolean reliable = guess.confidence != LayoutGuess.Confidence.LOW &&
+                guess.sizeConsistency != LayoutGuess.SizeConsistency.NO_MATCH;
+        String evidence = String.format(Locale.ROOT,
+                "size_from_pointee_field ptr=+0x%x size=+0x%x consistency=%s",
+                ptrField.fieldOffset,
+                sizeField.fieldOffset,
+                guess.sizeConsistency);
+        return new PointeeSource(
+                sizeField.fieldExpr,
+                reliable,
+                new PointeeFieldRelation(registry, ptrField.fieldOffset, sizeField.fieldOffset, guess.confidence, evidence),
+                evidence);
+    }
+
+    private static PointeeLayoutGuess.FieldGuess findField(PointeeLayoutGuess guess,
+                                                           PointeeLayoutGuess.FieldKind kind,
+                                                           long offset) {
+        if (guess == null || guess.fields == null) {
+            return null;
+        }
+        for (PointeeLayoutGuess.FieldGuess field : guess.fields) {
+            if (field != null && field.kind == kind && field.absoluteOffset == offset) {
+                return field;
+            }
+        }
+        return null;
     }
 
     private static AllocSite pickAllocHit(HeapSinkKey key,
