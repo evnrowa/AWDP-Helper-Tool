@@ -149,8 +149,8 @@ public class ReportDialog extends JDialog {
             }
         }
 
-        List<Finding> heapRisks = ctx != null ? ctx.getHeapFindings() : null;
-        if (heapRisks != null && !heapRisks.isEmpty()) {
+        List<Finding> heapRisks = filterVisibleHeapFindings(ctx != null ? ctx.getHeapFindings() : null);
+        if (!heapRisks.isEmpty()) {
             tabs.addTab("heap_findings (" + heapRisks.size() + ")", new HeapRisksPanel(heapRisks, ctx));
         }
         panel.add(tabs, BorderLayout.CENTER);
@@ -225,6 +225,20 @@ public class ReportDialog extends JDialog {
         if (reason != null && "already nullified".equalsIgnoreCase(reason.trim())) {
             return true;
         }
+        if (dp != null && !dp.canPatch && !f.danglingSlot) {
+            String level = dp.eligibilityLevel != null ? dp.eligibilityLevel.trim() : "";
+            String storageRegion = dp.storageRegion != null ? dp.storageRegion.trim() : "";
+            String loweredReason = reason != null ? reason.toLowerCase(Locale.ROOT) : "";
+            if ("DROP".equalsIgnoreCase(level)) {
+                return true;
+            }
+            if ("HEAP_OBJECT".equalsIgnoreCase(storageRegion) || "HEAP_ARRAY".equalsIgnoreCase(storageRegion)) {
+                return true;
+            }
+            if (loweredReason.contains("not replayable") || loweredReason.contains("already nullified")) {
+                return true;
+            }
+        }
         return f.nullified && !escapedForPresentation(f) && !f.danglingSlot;
     }
 
@@ -251,6 +265,23 @@ public class ReportDialog extends JDialog {
             }
         }
         return false;
+    }
+
+    private List<Finding> filterVisibleHeapFindings(List<Finding> findings) {
+        if (findings == null || findings.isEmpty()) {
+            return List.of();
+        }
+        List<Finding> out = new ArrayList<>();
+        for (Finding finding : findings) {
+            if (finding == null || finding.severity == null) {
+                continue;
+            }
+            if (finding.severity == org.awdp.helper.types.Severity.INFO) {
+                continue;
+            }
+            out.add(finding);
+        }
+        return out;
     }
 
     private JPanel buildTabAll(List<ResultModel.Finding> all, List<ResultModel.RiskWarning> warnings) {

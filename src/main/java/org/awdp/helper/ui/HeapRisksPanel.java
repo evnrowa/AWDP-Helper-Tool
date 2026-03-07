@@ -55,12 +55,7 @@ public final class HeapRisksPanel extends JPanel {
         setOpaque(false);
         this.ctx = ctx;
 
-        List<Finding> snapshot;
-        if (findings == null || findings.isEmpty()) {
-            snapshot = Collections.emptyList();
-        } else {
-            snapshot = Collections.unmodifiableList(new ArrayList<>(findings));
-        }
+        List<Finding> snapshot = Collections.unmodifiableList(filterVisibleFindings(findings));
 
         this.model = new FindingsTableModel(snapshot);
         this.table = new JTable(model);
@@ -101,6 +96,23 @@ public final class HeapRisksPanel extends JPanel {
             table.setRowSelectionInterval(0, 0);
             showDetailsForSelectedRow();
         }
+    }
+
+    private static List<Finding> filterVisibleFindings(List<Finding> findings) {
+        if (findings == null || findings.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<Finding> out = new ArrayList<>();
+        for (Finding finding : findings) {
+            if (finding == null || finding.severity == null) {
+                continue;
+            }
+            if (finding.severity == Severity.INFO) {
+                continue;
+            }
+            out.add(finding);
+        }
+        return out;
     }
 
     private void configureTable() {

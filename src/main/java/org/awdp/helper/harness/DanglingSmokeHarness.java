@@ -59,6 +59,9 @@ public final class DanglingSmokeHarness {
             
             // Case 6: UNKNOWN storage - must not crash
             harness.testCase6_UnknownStorage();
+
+            // Case 7: parent slot clear suppresses child field dangling
+            harness.testCase7_ParentSlotClearSuppressesField();
             
             harness.printSummary();
             
@@ -304,6 +307,38 @@ public final class DanglingSmokeHarness {
             
             testPass();
             
+        } catch (AssertionError e) {
+            testFail(e.getMessage());
+        } catch (Exception e) {
+            testFail("Unexpected exception: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Case 7: child field freed, but the parent persistent slot is cleared.
+     * This should suppress the child dangling finding by default.
+     */
+    private void testCase7_ParentSlotClearSuppressesField() {
+        testStart("Case 7: parent slot clear suppresses child field");
+
+        try {
+            StorageLocation field = new StorageLocation(StorageLocation.Kind.FIELD, null, 8);
+            boolean suppress = DanglingPointerAnalyzer.shouldSuppressByParentSlotKill(
+                    field,
+                    true,
+                    true,
+                    false);
+            boolean keepOnEscape = DanglingPointerAnalyzer.shouldSuppressByParentSlotKill(
+                    field,
+                    true,
+                    true,
+                    true);
+
+            assertTrue("field should be suppressed when parent slot is killed", suppress);
+            assertFalse("escaped field should remain visible", keepOnEscape);
+
+            testPass();
+
         } catch (AssertionError e) {
             testFail(e.getMessage());
         } catch (Exception e) {

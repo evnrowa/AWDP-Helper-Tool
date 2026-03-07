@@ -54,9 +54,21 @@ public class DanglingPointerAnalyzer {
 
     public ResultModel.Finding analyze(FreeCallLocator.FreeCallSite site, TaskMonitor monitor) throws CancelledException {
         StorageLocation storage = sliceAnalyzer.findStorageForArgument(site.callOp);
+        if (storage != null && storage.getKind() == StorageLocation.Kind.STACK) {
+            // Default policy: ignore stack-local pointer dangling findings. Most targets
+            // only care about revisitable persistent slots (global/field/registry entries).
+            return null;
+        }
+        PointerSliceAnalyzer.ParentSlotRef parentSlotRef = sliceAnalyzer.findParentPersistentSlotForArgument(site.callOp);
+        StorageLocation parentSlot = parentSlotRef != null ? parentSlotRef.getSlot() : null;
+        boolean childFieldOfPersistentSlot = parentSlotRef != null &&
+                parentSlotRef.isViaFieldDeref() &&
+                parentSlot != null &&
+                parentSlot.getKind() != StorageLocation.Kind.UNKNOWN;
         boolean nullified = false;
         boolean escaped = false;
         boolean slotCleared = false;
+        boolean parentSlotKilled = false;
         boolean trackSlot = isRevisitable(storage);
 
         SequenceNumber freeSeq = site.callOp.getSeqnum();
@@ -79,6 +91,10 @@ public class DanglingPointerAnalyzer {
                         slotCleared |= observeSlotWrite(storage, op, storeTarget);
                         nullified |= checkNullification(storage, op, storeTarget);
                     }
+                    if (childFieldOfPersistentSlot) {
+                        parentSlotKilled |= observeSlotWrite(parentSlot, op, storeTarget);
+                        parentSlotKilled |= checkNullification(parentSlot, op, storeTarget);
+                    }
                     escaped |= checkStoreEscape(storage, op);
                     break;
                 case PcodeOp.CALL:
@@ -95,6 +111,9 @@ public class DanglingPointerAnalyzer {
         }
 
         boolean danglingSlot = trackSlot && !(slotCleared || nullified);
+        if (shouldSuppressByParentSlotKill(storage, childFieldOfPersistentSlot, parentSlotKilled, escaped)) {
+            return null;
+        }
         Address freeAddr = site.getAddress();
         if (isPltThunk(freeAddr)) {
             return null;
@@ -305,9 +324,22 @@ public class DanglingPointerAnalyzer {
         StorageLocation.Kind kind = storage.getKind();
         return kind == StorageLocation.Kind.GLOBAL ||
                 kind == StorageLocation.Kind.GLOBAL_PTR ||
-                kind == StorageLocation.Kind.STACK ||
                 kind == StorageLocation.Kind.FIELD ||
                 kind == StorageLocation.Kind.GLOBAL_ARRAY;
+    }
+
+    public static boolean shouldSuppressByParentSlotKill(StorageLocation storage,
+                                                         boolean childFieldOfPersistentSlot,
+                                                         boolean parentSlotKilled,
+                                                         boolean escaped) {
+        if (storage == null || storage.getKind() != StorageLocation.Kind.FIELD) {
+            return false;
+        }
+        if (!childFieldOfPersistentSlot || !parentSlotKilled) {
+            return false;
+        }
+        // Only keep the finding when the freed field itself was clearly re-exported.
+        return !escaped;
     }
 
     private boolean isAllocationValue(Varnode value) {

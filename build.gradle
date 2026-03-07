@@ -553,6 +553,13 @@ tasks.register('runMemcpyLenUserControlSmokeHarness', JavaExec) {
     mainClass = 'org.awdp.helper.harness.MemcpyLenUserControlSmokeHarness'
 }
 
+tasks.register('runFormatStringSmokeHarness', JavaExec) {
+    group = 'verification'
+    description = 'Run FormatStringSmokeHarness: constant-initialized heap format should stay safe'
+    classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
+    mainClass = 'org.awdp.helper.harness.FormatStringSmokeHarness'
+}
+
 tasks.register('functionalCheck') {
     group = 'verification'
     description = 'Run full functional regression suite (all auto-runnable harnesses)'
@@ -560,6 +567,7 @@ tasks.register('functionalCheck') {
     dependsOn tasks.named('runPatchIrRouteSmokeHarness')
     dependsOn tasks.named('runPatchIrMemcpySmokeHarness')
     dependsOn tasks.named('runMemcpyLenUserControlSmokeHarness')
+    dependsOn tasks.named('runFormatStringSmokeHarness')
     dependsOn tasks.named('runStrcpyPatchSmokeHarness')
     dependsOn tasks.named('runStrcpyOverflowSemanticsHarness')
     dependsOn tasks.named('runCopyGuardRegressionHarness')

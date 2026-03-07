@@ -1,7 +1,9 @@
 package org.awdp.helper;
+import org.awdp.helper.analysis.format.PointerObjectIdentity;
 import org.awdp.helper.runtime.debug.DebugFlags;
 
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.Set;
 
 import org.awdp.helper.analysis.stack.StackAnalyzer;
@@ -12,7 +14,9 @@ import ghidra.program.model.address.AddressSpace;
 import ghidra.program.model.address.AddressOutOfBoundsException;
 import ghidra.program.model.address.AddressOverflowException;
 import ghidra.program.model.lang.Register;
+import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Program;
+import ghidra.program.model.pcode.HighFunction;
 import ghidra.program.model.pcode.PcodeOp;
 import ghidra.program.model.pcode.PcodeOpAST;
 import ghidra.program.model.pcode.Varnode;
@@ -23,6 +27,24 @@ import ghidra.program.model.pcode.Varnode;
  * finds a memory backed varnode (stack/global/field).
  */
 public class PointerSliceAnalyzer {
+    public static final class ParentSlotRef {
+        private final StorageLocation slot;
+        private final boolean viaFieldDeref;
+
+        public ParentSlotRef(StorageLocation slot, boolean viaFieldDeref) {
+            this.slot = slot != null ? slot : StorageLocation.unknown();
+            this.viaFieldDeref = viaFieldDeref;
+        }
+
+        public StorageLocation getSlot() {
+            return slot;
+        }
+
+        public boolean isViaFieldDeref() {
+            return viaFieldDeref;
+        }
+    }
+
     private static final boolean DEBUG = false;
     // NOTE: These traces are intentionally default-OFF to avoid polluting stdout during
     // normal analysis/harness runs. Enable explicitly with JVM properties.
@@ -94,6 +116,17 @@ public class PointerSliceAnalyzer {
             System.out.println("  resolved=" + loc);
         }
         return loc;
+    }
+
+    public ParentSlotRef findParentPersistentSlotForArgument(PcodeOpAST callOp) {
+        if (callOp == null || callOp.getNumInputs() < 2) {
+            return null;
+        }
+        return findParentPersistentSlot(callOp.getInput(1), new HashSet<>());
+    }
+
+    public PointerObjectIdentity resolvePointerIdentity(HighFunction hf, Varnode varnode, PcodeOpAST contextOp) {
+        return resolvePointerIdentity(hf, varnode, contextOp, new HashSet<>(), 0);
     }
 
     /**
@@ -249,6 +282,262 @@ public class PointerSliceAnalyzer {
             default:
                 return StorageLocation.unknown();
         }
+    }
+
+    private PointerObjectIdentity resolvePointerIdentity(HighFunction hf,
+                                                         Varnode varnode,
+                                                         PcodeOpAST contextOp,
+                                                         Set<Varnode> seen,
+                                                         int depth) {
+        if (varnode == null || depth > 48 || !seen.add(varnode)) {
+            return PointerObjectIdentity.unknown();
+        }
+
+        PcodeOp def = varnode.getDef();
+        if (def == null) {
+            PointerObjectIdentity regIdentity = resolveRegisterIdentity(hf, varnode, contextOp, seen, depth + 1);
+            if (!regIdentity.isUnknown()) {
+                return regIdentity;
+            }
+            StorageLocation loc = applyDisplay(walkDef(varnode, new HashSet<>(), null));
+            return PointerObjectIdentity.storageSlot(loc);
+        }
+
+        switch (def.getOpcode()) {
+            case PcodeOp.COPY:
+            case PcodeOp.CAST:
+            case PcodeOp.INT_SEXT:
+            case PcodeOp.INT_ZEXT:
+            case PcodeOp.INDIRECT:
+                return resolvePointerIdentity(hf, def.getInput(0), contextOpFrom(def, contextOp), seen, depth + 1);
+            case PcodeOp.INT_ADD:
+            case PcodeOp.INT_SUB:
+            case PcodeOp.PTRADD:
+            case PcodeOp.PTRSUB: {
+                PointerObjectIdentity base = resolvePointerIdentity(hf, def.getInput(0), contextOpFrom(def, contextOp), seen, depth + 1);
+                if (!base.isUnknown()) {
+                    return base;
+                }
+                if (def.getNumInputs() > 1) {
+                    return resolvePointerIdentity(hf, def.getInput(1), contextOpFrom(def, contextOp), seen, depth + 1);
+                }
+                return PointerObjectIdentity.unknown();
+            }
+            case PcodeOp.LOAD: {
+                StorageLocation slot = applyDisplay(identifyLocationFromAddress(def.getInput(1), (PcodeOp) null));
+                if (slot.getKind() == StorageLocation.Kind.UNKNOWN) {
+                    return PointerObjectIdentity.unknown();
+                }
+                PointerObjectIdentity stored = resolveStoredIdentityForSlot(hf, slot, contextOpFrom(def, contextOp), seen, depth + 1);
+                if (!stored.isUnknown()) {
+                    return stored;
+                }
+                return PointerObjectIdentity.storageSlot(slot);
+            }
+            case PcodeOp.CALL:
+            case PcodeOp.CALLIND:
+                return isAllocatorCall(def) ? PointerObjectIdentity.heapAlloc(def.getSeqnum() != null ? def.getSeqnum().getTarget() : null)
+                        : PointerObjectIdentity.unknown();
+            default:
+                return PointerObjectIdentity.unknown();
+        }
+    }
+
+    private PointerObjectIdentity resolveRegisterIdentity(HighFunction hf,
+                                                          Varnode varnode,
+                                                          PcodeOpAST contextOp,
+                                                          Set<Varnode> seen,
+                                                          int depth) {
+        if (hf == null || contextOp == null || varnode == null || !varnode.isRegister()) {
+            return PointerObjectIdentity.unknown();
+        }
+        Register reg = resolveRegister(varnode);
+        if (reg == null) {
+            return PointerObjectIdentity.unknown();
+        }
+        PcodeOpAST priorDef = findLastRegisterDefinition(hf, reg, contextOp);
+        if (priorDef == null || priorDef.getOutput() == null) {
+            return PointerObjectIdentity.unknown();
+        }
+        return resolvePointerIdentity(hf, priorDef.getOutput(), priorDef, seen, depth + 1);
+    }
+
+    private PointerObjectIdentity resolveStoredIdentityForSlot(HighFunction hf,
+                                                               StorageLocation slot,
+                                                               PcodeOpAST contextOp,
+                                                               Set<Varnode> seen,
+                                                               int depth) {
+        if (hf == null || contextOp == null || slot == null || slot.getKind() == StorageLocation.Kind.UNKNOWN) {
+            return PointerObjectIdentity.unknown();
+        }
+        PcodeOpAST lastStore = findLastStoreToSlot(hf, slot, contextOp);
+        if (lastStore == null || lastStore.getNumInputs() < 3) {
+            return PointerObjectIdentity.unknown();
+        }
+        return resolvePointerIdentity(hf, lastStore.getInput(2), lastStore, seen, depth + 1);
+    }
+
+    private PcodeOpAST findLastRegisterDefinition(HighFunction hf, Register reg, PcodeOpAST beforeOp) {
+        if (hf == null || reg == null || beforeOp == null) {
+            return null;
+        }
+        PcodeOpAST last = null;
+        Iterator<PcodeOpAST> it = hf.getPcodeOps();
+        while (it != null && it.hasNext()) {
+            PcodeOpAST op = it.next();
+            if (op == beforeOp) {
+                break;
+            }
+            Varnode out = op.getOutput();
+            if (out == null) {
+                continue;
+            }
+            Register outReg = resolveRegister(out);
+            if (outReg != null && outReg.getName().equals(reg.getName())) {
+                last = op;
+            }
+        }
+        return last;
+    }
+
+    private PcodeOpAST findLastStoreToSlot(HighFunction hf, StorageLocation slot, PcodeOpAST beforeOp) {
+        if (hf == null || slot == null || beforeOp == null) {
+            return null;
+        }
+        PcodeOpAST last = null;
+        Iterator<PcodeOpAST> it = hf.getPcodeOps();
+        while (it != null && it.hasNext()) {
+            PcodeOpAST op = it.next();
+            if (op == beforeOp) {
+                break;
+            }
+            if (op.getOpcode() != PcodeOp.STORE || op.getNumInputs() < 3) {
+                continue;
+            }
+            StorageLocation target = applyDisplay(identifyLocationFromAddress(op.getInput(1), (PcodeOp) null));
+            if (slot.equals(target)) {
+                last = op;
+            }
+        }
+        return last;
+    }
+
+    private PcodeOpAST contextOpFrom(PcodeOp def, PcodeOpAST fallback) {
+        return def instanceof PcodeOpAST ast ? ast : fallback;
+    }
+
+    private boolean isAllocatorCall(PcodeOp op) {
+        if (program == null || op == null || op.getNumInputs() < 1) {
+            return false;
+        }
+        Address target = op.getInput(0) != null ? op.getInput(0).getAddress() : null;
+        if (target == null) {
+            return false;
+        }
+        Function fn = program.getFunctionManager().getFunctionAt(target);
+        if (fn == null || fn.getName() == null) {
+            return false;
+        }
+        String lower = fn.getName().toLowerCase();
+        return lower.contains("malloc") || lower.contains("calloc") || lower.contains("realloc");
+    }
+
+    private ParentSlotRef findParentPersistentSlot(Varnode varnode, Set<Varnode> seen) {
+        if (varnode == null || !seen.add(varnode)) {
+            return null;
+        }
+        PcodeOp def = varnode.getDef();
+        if (def == null) {
+            return null;
+        }
+        switch (def.getOpcode()) {
+            case PcodeOp.COPY:
+            case PcodeOp.CAST:
+            case PcodeOp.INT_SEXT:
+            case PcodeOp.INT_ZEXT:
+            case PcodeOp.INDIRECT:
+                return findParentPersistentSlot(def.getInput(0), seen);
+            case PcodeOp.LOAD: {
+                if (def.getNumInputs() < 2) {
+                    return null;
+                }
+                StorageLocation direct = applyDisplay(identifyLocationFromAddress(def.getInput(1), (PcodeOp) null));
+                if (isPersistentParentSlot(direct)) {
+                    return new ParentSlotRef(direct, false);
+                }
+                ParentSlotRef nested = findParentPersistentSlotInAddress(def.getInput(1), seen);
+                if (nested != null && isPersistentParentSlot(nested.getSlot())) {
+                    return new ParentSlotRef(nested.getSlot(), true);
+                }
+                return null;
+            }
+            case PcodeOp.INT_ADD:
+            case PcodeOp.INT_SUB:
+            case PcodeOp.PTRADD:
+            case PcodeOp.PTRSUB: {
+                ParentSlotRef left = findParentPersistentSlot(def.getInput(0), seen);
+                if (left != null) {
+                    return left;
+                }
+                if (def.getNumInputs() > 1) {
+                    return findParentPersistentSlot(def.getInput(1), seen);
+                }
+                return null;
+            }
+            default:
+                return null;
+        }
+    }
+
+    private ParentSlotRef findParentPersistentSlotInAddress(Varnode addrVn, Set<Varnode> seen) {
+        if (addrVn == null || !seen.add(addrVn)) {
+            return null;
+        }
+        PcodeOp def = addrVn.getDef();
+        if (def == null) {
+            return null;
+        }
+        switch (def.getOpcode()) {
+            case PcodeOp.COPY:
+            case PcodeOp.CAST:
+            case PcodeOp.INT_SEXT:
+            case PcodeOp.INT_ZEXT:
+            case PcodeOp.INDIRECT:
+                return findParentPersistentSlotInAddress(def.getInput(0), seen);
+            case PcodeOp.LOAD: {
+                if (def.getNumInputs() < 2) {
+                    return null;
+                }
+                StorageLocation slot = applyDisplay(identifyLocationFromAddress(def.getInput(1), (PcodeOp) null));
+                if (isPersistentParentSlot(slot)) {
+                    return new ParentSlotRef(slot, true);
+                }
+                return findParentPersistentSlotInAddress(def.getInput(1), seen);
+            }
+            case PcodeOp.INT_ADD:
+            case PcodeOp.INT_SUB:
+            case PcodeOp.PTRADD:
+            case PcodeOp.PTRSUB: {
+                ParentSlotRef left = findParentPersistentSlotInAddress(def.getInput(0), seen);
+                if (left != null) {
+                    return left;
+                }
+                if (def.getNumInputs() > 1) {
+                    return findParentPersistentSlotInAddress(def.getInput(1), seen);
+                }
+                return null;
+            }
+            default:
+                return null;
+        }
+    }
+
+    private boolean isPersistentParentSlot(StorageLocation loc) {
+        if (loc == null) {
+            return false;
+        }
+        StorageLocation.Kind kind = loc.getKind();
+        return kind == StorageLocation.Kind.GLOBAL_PTR || kind == StorageLocation.Kind.GLOBAL_ARRAY;
     }
 
     /**
