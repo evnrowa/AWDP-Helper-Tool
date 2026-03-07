@@ -27,6 +27,11 @@ public class AnalysisRunner {
     private static final boolean DEBUG_INVARIANT = Boolean.getBoolean("awdp.debug.invariant");
     private static final boolean DEBUG_INVARIANT_DEMO_LEGACY_WRITE = Boolean.getBoolean("awdp.debug.invariant.demoLegacyWrite");
 
+    @FunctionalInterface
+    public interface ProgressListener {
+        void onProgress(int percent, String message);
+    }
+
     public static class Result {
         private final ResultModel model;
         private final String json;
@@ -72,6 +77,10 @@ public class AnalysisRunner {
     }
 
     public Result analyze(File binary, AddressStyle style) throws Exception {
+        return analyze(binary, style, null);
+    }
+
+    public Result analyze(File binary, AddressStyle style, @Nullable ProgressListener progressListener) throws Exception {
         ProgramLoadStage loadStage = new ProgramLoadStage();
         CallsiteDiscoveryStage discoveryStage = new CallsiteDiscoveryStage();
         PatchPlanningStage planningStage = new PatchPlanningStage();
@@ -80,10 +89,12 @@ public class AnalysisRunner {
         final AnalysisInvariantHook invariantHook = DEBUG_INVARIANT ? new AnalysisInvariantChecker(binary) : null;
         final ResultModel invariantEmptyModel = DEBUG_INVARIANT ? new ResultModel() : null;
 
+        progress(progressListener, 5, "Initializing analysis runtime");
         if (DEBUG_INVARIANT) {
             invariantHook.beforeStage("ProgramLoadStage", invariantEmptyModel);
         }
         ResultModel loadBefore = DEBUG_INVARIANT ? ResultModelShallowCopy.of(invariantEmptyModel) : null;
+        progress(progressListener, 20, "Loading program into Ghidra");
         ProgramLoadStage.LoadedProgram loaded = loadStage.load(binary, style);
         if (DEBUG_INVARIANT) {
             invariantHook.afterStage("ProgramLoadStage", loadBefore, invariantEmptyModel);
@@ -105,6 +116,7 @@ public class AnalysisRunner {
                     TaskMonitor.DUMMY,
                     fullSolver);
 
+            progress(progressListener, 45, "Discovering callsites");
             if (DEBUG_INVARIANT) {
                 invariantHook.beforeStage("CallsiteDiscoveryStage", invariantEmptyModel);
             }
@@ -118,6 +130,7 @@ public class AnalysisRunner {
             if (DEBUG_INVARIANT) {
                 invariantHook.beforeStage("SemanticsAnalysisStage", invariantEmptyModel);
             }
+            progress(progressListener, 70, "Analyzing vulnerability semantics");
             ResultModel model = semanticsStage.analyze(callsites, ctx);
             if (DEBUG_INVARIANT) {
                 ResultModel semanticsBefore = ResultModelShallowCopy.of(model);
@@ -129,6 +142,7 @@ public class AnalysisRunner {
             // Heap analysis is analysis-only and attaches extra context for GUI inspection.
             // It must not influence the JSON report or patch planning.
             try {
+                progress(progressListener, 85, "Analyzing heap-specific facts");
                 HeapProblemAnalysisEntrypoint entry = new HeapProblemAnalysisEntrypoint(loaded.program);
                 entry.analyze(ctx);
             } catch (Throwable t) {
@@ -137,13 +151,22 @@ public class AnalysisRunner {
                 }
             }
 
+            progress(progressListener, 95, "Generating report");
             ByteArrayOutputStream jsonOut = new ByteArrayOutputStream();
             new JsonReportWriter().write(model, jsonOut);
             String json = jsonOut.toString(StandardCharsets.UTF_8);
+            progress(progressListener, 100, "Analysis complete");
             return new Result(model, json, ctx);
         } finally {
             loaded.loader.close();
         }
+    }
+
+    private static void progress(@Nullable ProgressListener listener, int percent, String message) {
+        if (listener == null) {
+            return;
+        }
+        listener.onProgress(Math.max(0, Math.min(100, percent)), message != null ? message : "");
     }
 
     private static void maybeInjectDemoLegacyWrite(ResultModel beforeForInvariantHook, ResultModel afterForInvariantHook) {
