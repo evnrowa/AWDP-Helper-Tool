@@ -17,6 +17,7 @@ public enum CanonicalApi {
     // WRITE_MEM
     READ,
     RECV,
+    FREAD,
     GETLINE,
     FGETS,
     GETS,

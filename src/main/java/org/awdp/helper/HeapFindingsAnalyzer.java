@@ -43,6 +43,7 @@ public final class HeapFindingsAnalyzer {
                                    List<SemanticClosureResult> closureResults,
                                    Map<HeapRegistry, HeapDanglingSlotEvidence.Summary> danglingSlotEvidence,
                                    List<NonRegistryWriteHit> nonRegistryWriteHits,
+                                   List<GrowableInputFact> growableInputFacts,
                                    HeapContractBuilder.Result contractResult,
                                    Map<HeapSinkKey, List<HeapGuardContract>> sinkGuardContracts,
                                    Map<HeapSinkKey, HeapProofResult> writeProofs,
@@ -122,6 +123,32 @@ public final class HeapFindingsAnalyzer {
                         buildExplanation(hit.function, null, null, evidence, impact),
                         hit.evidenceQuality,
                         hit.callsite));
+            }
+        }
+
+        // 0c) Growable helper trailing-NUL off-by-null (facts-only, same function)
+        if (growableInputFacts != null && !growableInputFacts.isEmpty()) {
+            for (GrowableInputFact fact : growableInputFacts) {
+                if (fact == null || fact.function == null) {
+                    continue;
+                }
+                String summary = "手写 growable 输入 helper 存在 off-by-null 越界写入风险";
+                String evidence = String.format(Locale.ROOT,
+                        "inputApi=%s reallocGrowth=%s returnsHeapBuffer=%s",
+                        fact.inputApi,
+                        fact.hasReallocGrowth ? "true" : "false",
+                        fact.returnsHeapBuffer ? "true" : "false");
+                String impact = "当缓冲区恰好写满且下一字符触发退出时，末尾 NUL 可能落到 chunk 边界外 1 字节。";
+                findings.add(new Finding(null,
+                        fact.function,
+                        FindingType.OOB_NULL_WRITE_POSSIBLE,
+                        fact.evidenceQuality != null && fact.evidenceQuality.confidence == EvidenceQuality.Confidence.STRONG
+                                ? Severity.HIGH
+                                : Severity.MED,
+                        summary,
+                        buildExplanation(fact.function, null, null, evidence, impact),
+                        fact.evidenceQuality,
+                        fact.terminatorWriteSite));
             }
         }
 
@@ -1369,7 +1396,7 @@ public final class HeapFindingsAnalyzer {
             return false;
         }
         return switch (api) {
-            case READ, RECV, GETLINE, FGETS, GETS, SCANF, MEMCPY, MEMMOVE, STRNCPY, STRCPY -> true;
+            case READ, RECV, FREAD, GETLINE, FGETS, GETS, SCANF, MEMCPY, MEMMOVE, STRNCPY, STRCPY -> true;
             default -> false;
         };
     }

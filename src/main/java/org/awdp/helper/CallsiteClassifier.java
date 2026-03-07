@@ -76,10 +76,15 @@ public final class CallsiteClassifier {
             }
 
             // Standardize args as the call inputs excluding the destination.
+            // For recognized wrappers, keep the raw call arguments instead of aggressively
+            // unwrapping them; internal wrapper calls often lose dst/len separation if both
+            // arguments are collapsed through transparent COPY/CAST chains.
             List<Varnode> args = new ArrayList<>();
+            boolean preserveRawWrapperArgs = wrapperBufParamIndex != null || wrapperLenParamIndex != null;
             int nIn = op.getNumInputs();
             for (int i = 1; i < nIn; i++) {
-                args.add(VarnodeFlowUtil.unwrapTransparent(op.getInput(i), 2));
+                Varnode arg = op.getInput(i);
+                args.add(preserveRawWrapperArgs ? arg : VarnodeFlowUtil.unwrapTransparent(arg, 2));
             }
 
             if (DebugGate.enabled("heap.callsites")) {
@@ -193,6 +198,7 @@ public final class CallsiteClassifier {
 
             case "read", "_read" -> CanonicalApi.READ;
             case "recv", "_recv" -> CanonicalApi.RECV;
+            case "fread", "_fread" -> CanonicalApi.FREAD;
             case "getline", "_getline" -> CanonicalApi.GETLINE;
             case "fgets", "_fgets" -> CanonicalApi.FGETS;
             case "gets", "_gets" -> CanonicalApi.GETS;
@@ -220,7 +226,7 @@ public final class CallsiteClassifier {
         return switch (api) {
             case MALLOC, CALLOC, REALLOC -> ApiKind.ALLOC;
             case FREE -> ApiKind.FREE;
-            case READ, RECV, GETLINE, FGETS, GETS, SCANF, MEMCPY, MEMMOVE, STRNCPY, STRCPY -> ApiKind.WRITE_MEM;
+            case READ, RECV, FREAD, GETLINE, FGETS, GETS, SCANF, MEMCPY, MEMMOVE, STRNCPY, STRCPY -> ApiKind.WRITE_MEM;
             case WRITE, SEND, FWRITE, PUTS, PRINTF -> ApiKind.OUTPUT;
             default -> ApiKind.OTHER;
         };

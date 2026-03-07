@@ -1,4 +1,5 @@
 package org.awdp.helper.harness;
+import org.awdp.helper.analysis.heap.GrowableInputFact;
 import org.awdp.helper.model.Finding;
 
 import org.awdp.helper.*;
@@ -56,16 +57,19 @@ public final class HeapObnWrapperSmokeHarness {
             File cont = resolveElfPath("awdp.harness.heap.obn.continue", new File(dir, "obn_continue"));
             File nested = resolveElfPath("awdp.harness.heap.obn.nested", new File(dir, "obn_nested"));
             File strcpy = resolveElfPath("awdp.harness.heap.obn.strcpy", new File(dir, "obn_strcpy"));
+            File growable = resolveElfPath("awdp.harness.heap.obn.growable", new File(dir, "obn_growable_getc"));
 
             h.assertExists(brk);
             h.assertExists(cont);
             h.assertExists(nested);
             h.assertExists(strcpy);
+            h.assertExists(growable);
 
             h.caseObn("Case 1: break in loop (should PROVE OOB)", brk);
             h.caseObn("Case 2: continue in loop (should PROVE OOB)", cont);
             h.caseObn("Case 3: nested loop/continue (should PROVE OOB)", nested);
             h.caseObnMemset("Case 4: strcpy from zeroed buffer (should tag MEMSET OBN)", strcpy);
+            h.caseGrowable("Case 5: growable getc helper (should detect trailing NUL OOB)", growable);
 
             h.printSummary();
         } catch (Throwable t) {
@@ -135,6 +139,37 @@ public final class HeapObnWrapperSmokeHarness {
                         .filter(h -> h != null && h.nullWriteSource == NullWriteSource.MEMSET_ZERO)
                         .count();
                 assertTrue("should tag memset-zero source", tagged >= 1);
+
+                testPass();
+            } finally {
+                ar.loader.close();
+            }
+        } catch (AssertionError e) {
+            testFail(e.getMessage());
+        } catch (Exception e) {
+            testFail("Unexpected exception: " + e.getMessage());
+        }
+    }
+
+    private void caseGrowable(String title, File elf) {
+        testStart(title);
+        try {
+            AnalyzeResult ar = analyze(elf);
+            try {
+                HeapProblemAnalysisEntrypoint.EntryResult r = ar.entry;
+                assertTrue("should enter heap mode", r.enterHeapMode);
+
+                List<Finding> findings = ar.ctx.getHeapFindings();
+                long n = findings == null ? 0 : findings.stream()
+                        .filter(f -> f != null && f.type == FindingType.OOB_NULL_WRITE_POSSIBLE)
+                        .count();
+                assertTrue("should have OBN finding", n >= 1);
+
+                List<GrowableInputFact> facts = ar.ctx.getHeapGrowableInputFacts();
+                long growable = facts == null ? 0 : facts.stream()
+                        .filter(f -> f != null)
+                        .count();
+                assertTrue("should recognize growable helper fact", growable >= 1);
 
                 testPass();
             } finally {

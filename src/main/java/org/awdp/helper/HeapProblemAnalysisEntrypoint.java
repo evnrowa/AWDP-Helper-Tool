@@ -100,6 +100,7 @@ public final class HeapProblemAnalysisEntrypoint {
             List<LayoutGuess> layoutGuesses = List.of();
             List<PointeeLayoutGuess> pointeeLayoutGuesses = List.of();
             List<SemanticClosureResult> closureResults = List.of();
+            List<GrowableInputFact> growableInputFacts = List.of();
             Map<HeapRegistry, HeapDanglingSlotEvidence.Summary> danglingSlotEv = Map.of();
             HeapContractBuilder.Result contractResult = HeapContractBuilder.Result.empty();
             Map<HeapSinkKey, List<HeapGuardContract>> sinkGuardContracts = Map.of();
@@ -138,6 +139,10 @@ public final class HeapProblemAnalysisEntrypoint {
                 HeapSemanticClosureAnalyzer sca = new HeapSemanticClosureAnalyzer();
                 closureResults = sca.analyzeAll(regs, roleFacts, guardFacts, layoutGuesses);
                 ctx.attachHeapClosureResults(closureResults);
+
+                GrowableInputHelperAnalyzer gia = new GrowableInputHelperAnalyzer(program);
+                growableInputFacts = gia.analyzeAll(rr != null ? rr.callsiteFacts : List.of());
+                ctx.attachHeapGrowableInputFacts(growableInputFacts);
 
                 // Optional: dangling slot evidence (analysis-only)
                 try {
@@ -185,7 +190,7 @@ public final class HeapProblemAnalysisEntrypoint {
             // Step 7: Findings (analysis-only, facts-only)
             HeapFindingsAnalyzer fa = new HeapFindingsAnalyzer();
             ctx.attachHeapFindings(fa.analyzeAll(regs, roleFacts, guardFacts, layoutGuesses, closureResults, danglingSlotEv,
-                    rr != null ? rr.nonRegistryWriteHits : null, contractResult, sinkGuardContracts, writeProofs, readProofs));
+                    rr != null ? rr.nonRegistryWriteHits : null, growableInputFacts, contractResult, sinkGuardContracts, writeProofs, readProofs));
 
             // Debug-only, centralized dump (stderr only). Default is OFF.
             // Order is fixed: facts -> closure -> findings.

@@ -1,5 +1,6 @@
 package org.awdp.helper;
 import org.awdp.helper.analysis.heap.PointeeLayoutGuess;
+import org.awdp.helper.analysis.heap.GrowableInputFact;
 import org.awdp.helper.evidence.*;
 import org.awdp.helper.model.Finding;
 import org.awdp.helper.runtime.debug.DebugGate;
@@ -34,6 +35,8 @@ public final class AnalysisContext {
     private List<FunctionRoleFacts> heapFunctionRoleFacts;
     @SuppressWarnings("unused")
     private List<NonRegistryWriteHit> heapNonRegistryWriteHits;
+    @SuppressWarnings("unused")
+    private List<GrowableInputFact> heapGrowableInputFacts;
 
     // Heap guard/layout facts (analysis-only, not serialized)
     @SuppressWarnings("unused")
@@ -109,6 +112,14 @@ public final class AnalysisContext {
 
     /**
      * NOTE:
+     * Growable helper facts are analysis-only.
+     */
+    public void attachHeapGrowableInputFacts(List<GrowableInputFact> facts) {
+        this.heapGrowableInputFacts = facts;
+    }
+
+    /**
+     * NOTE:
      * Heap guard facts are analysis-only.
      * They must NOT affect legacy detectors, reports, or smoke harness outputs.
      */
@@ -175,6 +186,13 @@ public final class AnalysisContext {
      */
     public List<NonRegistryWriteHit> getHeapNonRegistryWriteHits() {
         return heapNonRegistryWriteHits != null ? List.copyOf(heapNonRegistryWriteHits) : List.of();
+    }
+
+    /**
+     * Read-only access for GUI/inspection.
+     */
+    public List<GrowableInputFact> getHeapGrowableInputFacts() {
+        return heapGrowableInputFacts != null ? List.copyOf(heapGrowableInputFacts) : List.of();
     }
 
     /**
@@ -247,16 +265,18 @@ public final class AnalysisContext {
         int guardsN = heapGuardFacts != null ? heapGuardFacts.size() : 0;
         int layoutsN = heapLayoutGuesses != null ? heapLayoutGuesses.size() : 0;
         int pointeeLayoutsN = heapPointeeLayoutGuesses != null ? heapPointeeLayoutGuesses.size() : 0;
+        int growableN = heapGrowableInputFacts != null ? heapGrowableInputFacts.size() : 0;
         int closureN = heapClosureResults != null ? heapClosureResults.size() : 0;
         int findingsN = heapFindings != null ? heapFindings.size() : 0;
         DebugGate.logf(key,
-                "summary callsites=%d functionFacts=%d hits=%d guards=%d layouts=%d pointeeLayouts=%d closure=%d findings=%d",
+                "summary callsites=%d functionFacts=%d hits=%d guards=%d layouts=%d pointeeLayouts=%d growable=%d closure=%d findings=%d",
                 callsitesN,
                 fnFactsN,
                 hitsN,
                 guardsN,
                 layoutsN,
                 pointeeLayoutsN,
+                growableN,
                 closureN,
                 findingsN);
 
@@ -430,6 +450,23 @@ public final class AnalysisContext {
                             truncate(String.valueOf(lg.usedOffset.offsetChain), 120),
                             lg.confidence);
                 }
+            }
+        }
+
+        if (heapGrowableInputFacts != null) {
+            for (GrowableInputFact gf : heapGrowableInputFacts) {
+                if (gf == null || gf.function == null) {
+                    continue;
+                }
+                DebugGate.logf(key,
+                        "growable fn=%s@%s site=%s api=%s realloc=%s returnsHeap=%s quality=%s",
+                        gf.function.getName(),
+                        fmtAddr(gf.function.getEntryPoint() != null ? gf.function.getEntryPoint().getOffset() : -1),
+                        gf.terminatorWriteSite != null ? gf.terminatorWriteSite : "?",
+                        gf.inputApi,
+                        gf.hasReallocGrowth,
+                        gf.returnsHeapBuffer,
+                        gf.evidenceQuality);
             }
         }
 

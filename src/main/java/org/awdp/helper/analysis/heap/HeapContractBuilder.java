@@ -1,19 +1,27 @@
 package org.awdp.helper.analysis.heap;
 
+import org.awdp.helper.FunctionUtils;
 import org.awdp.helper.FunctionRoleFacts;
 import org.awdp.helper.HeapRegistry;
 import org.awdp.helper.HeapPtrArraySidecarAnalyzer;
 import org.awdp.helper.LayoutGuess;
 
+import ghidra.program.model.address.Address;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Program;
+import ghidra.program.model.pcode.HighFunction;
+import ghidra.program.model.pcode.PcodeOp;
+import ghidra.program.model.pcode.PcodeOpAST;
 import ghidra.program.model.pcode.Varnode;
 
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Builds sink-level contracts shared by EDIT(write) and SHOW(read) paths.
@@ -23,6 +31,7 @@ public final class HeapContractBuilder {
 
     private final Program program;
     private final PointeeFieldAccessResolver pointeeResolver;
+    private final Map<Function, HighFunction> highFunctionCache = new HashMap<>();
 
     public HeapContractBuilder(Program program) {
         this.program = program;
@@ -161,21 +170,29 @@ public final class HeapContractBuilder {
         FunctionRoleFacts.AllocHit alloc = allocSite != null ? allocSite.hit : null;
         PointeeSource pointeeSource = derivePointeeSource(fn, registry, objectPtrExpr, lenExpr,
                 pointeeByRegistry != null ? pointeeByRegistry.get(registry) : null);
+        Varnode reloadedAllocSizeExpr = pointeeSource == null
+                ? deriveStoredReloadSizeExpr(key, fn, lenExpr, alloc)
+                : null;
 
         Varnode objectSizeExpr = pointeeSource != null && pointeeSource.sizeExpr != null
                 ? pointeeSource.sizeExpr
-                : (alloc != null ? alloc.allocSizeExpr : null);
+                : (reloadedAllocSizeExpr != null
+                ? reloadedAllocSizeExpr
+                : (alloc != null ? alloc.allocSizeExpr : null));
         boolean fromPointee = pointeeSource != null && pointeeSource.sizeExpr != null;
-        boolean fromAlloc = !fromPointee && alloc != null && alloc.allocSizeExpr != null;
+        boolean fromStoredReload = !fromPointee && reloadedAllocSizeExpr != null;
+        boolean fromAlloc = !fromPointee && !fromStoredReload && alloc != null && alloc.allocSizeExpr != null;
         boolean fromSidecar = registry != null && registry.metadata != null &&
                 registry.metadata.containsKey(HeapPtrArraySidecarAnalyzer.META_SIZE_TABLE);
-        boolean reliable = fromPointee ? pointeeSource.reliable : fromAlloc;
+        boolean reliable = fromPointee ? pointeeSource.reliable : (fromStoredReload || fromAlloc);
         Long objectMin = HeapContractSupport.minValue(objectSizeExpr);
         Long objectMax = HeapContractSupport.maxValue(objectSizeExpr);
 
         String evidence;
         if (fromPointee) {
             evidence = pointeeSource.evidence;
+        } else if (fromStoredReload) {
+            evidence = "size_from_store_reload_of_alloc_size";
         } else if (fromAlloc) {
             evidence = allocSite != null && allocSite.function == key.function
                     ? "size_from_same_function_alloc"
@@ -200,6 +217,226 @@ public final class HeapContractBuilder {
                 pointeeSource != null ? pointeeSource.relation : null,
                 reliable,
                 evidence);
+    }
+
+    private Varnode deriveStoredReloadSizeExpr(HeapSinkKey key,
+                                               Function fn,
+                                               Varnode lenExpr,
+                                               FunctionRoleFacts.AllocHit alloc) {
+        if (key == null || fn == null || lenExpr == null || alloc == null || alloc.allocSizeExpr == null) {
+            return null;
+        }
+        PcodeOp loadDef = definingLoad(lenExpr);
+        if (loadDef == null || loadDef.getNumInputs() < 2) {
+            return null;
+        }
+        Address sinkCallsite = key.sinkCallsite;
+        Address loadSite = loadDef.getSeqnum() != null ? loadDef.getSeqnum().getTarget() : null;
+        if (sinkCallsite != null && loadSite != null && loadSite.compareTo(sinkCallsite) > 0) {
+            return null;
+        }
+        Varnode loadAddr = loadDef.getInput(1);
+        HighFunction hf = highFunctionCache.computeIfAbsent(fn, FunctionUtils::getHighFunction);
+        if (hf == null) {
+            return null;
+        }
+        for (PcodeOpAST op : iterable(hf)) {
+            if (op == null || op.getOpcode() != PcodeOp.STORE || op.getNumInputs() < 3) {
+                continue;
+            }
+            Address storeSite = op.getSeqnum() != null ? op.getSeqnum().getTarget() : null;
+            if (loadSite != null && storeSite != null && storeSite.compareTo(loadSite) > 0) {
+                continue;
+            }
+            Varnode storedVal = unwrapTransparent(op.getInput(2), 6);
+            if (!sameScalarValue(storedVal != null ? storedVal : op.getInput(2), alloc.allocSizeExpr)) {
+                continue;
+            }
+            if (sameAddressExpr(op.getInput(1), loadAddr)) {
+                return lenExpr;
+            }
+        }
+        return null;
+    }
+
+    private static PcodeOp definingLoad(Varnode expr) {
+        Varnode cur = unwrapTransparent(expr, 6);
+        if (cur == null) {
+            cur = expr;
+        }
+        PcodeOp def = cur != null ? cur.getDef() : null;
+        return def != null && def.getOpcode() == PcodeOp.LOAD ? def : null;
+    }
+
+    private static boolean sameScalarValue(Varnode a, Varnode b) {
+        if (a == null || b == null) {
+            return false;
+        }
+        Varnode ua = unwrapTransparent(a, 6);
+        Varnode ub = unwrapTransparent(b, 6);
+        if (ua == null) {
+            ua = a;
+        }
+        if (ub == null) {
+            ub = b;
+        }
+        return ua.equals(ub) ||
+                HeapContractSupport.sameStorage(ua, ub) ||
+                flowsFrom(ua, ub, 6) ||
+                flowsFrom(ub, ua, 6);
+    }
+
+    private static boolean sameAddressExpr(Varnode a, Varnode b) {
+        if (a == null || b == null) {
+            return false;
+        }
+        LinearAddr pa = parseLinearAddr(a, 6, new HashSet<>());
+        LinearAddr pb = parseLinearAddr(b, 6, new HashSet<>());
+        if (pa != null && pb != null && pa.disp == pb.disp && sameScalarValue(pa.base, pb.base)) {
+            return true;
+        }
+        Varnode ua = unwrapTransparent(a, 6);
+        Varnode ub = unwrapTransparent(b, 6);
+        if (ua == null) {
+            ua = a;
+        }
+        if (ub == null) {
+            ub = b;
+        }
+        return ua.equals(ub) ||
+                HeapContractSupport.sameStorage(ua, ub) ||
+                flowsFrom(ua, ub, 6) ||
+                flowsFrom(ub, ua, 6);
+    }
+
+    private static final class LinearAddr {
+        final Varnode base;
+        final long disp;
+
+        LinearAddr(Varnode base, long disp) {
+            this.base = base;
+            this.disp = disp;
+        }
+    }
+
+    private static LinearAddr parseLinearAddr(Varnode expr, int depth, Set<Varnode> seen) {
+        if (expr == null || depth < 0 || !seen.add(expr)) {
+            return null;
+        }
+        Varnode u = unwrapTransparent(expr, 2);
+        if (u == null) {
+            u = expr;
+        }
+        PcodeOp def = u.getDef();
+        if (def == null) {
+            return new LinearAddr(u, 0);
+        }
+        int opc = def.getOpcode();
+        if (opc == PcodeOp.INT_ADD || opc == PcodeOp.PTRSUB || opc == PcodeOp.PTRADD) {
+            for (int i = 0; i < def.getNumInputs(); i++) {
+                Varnode in = def.getInput(i);
+                if (in == null || !in.isConstant()) {
+                    continue;
+                }
+                long disp = in.getOffset();
+                for (int j = 0; j < def.getNumInputs(); j++) {
+                    if (i == j) {
+                        continue;
+                    }
+                    LinearAddr base = parseLinearAddr(def.getInput(j), depth - 1, seen);
+                    if (base != null) {
+                        return new LinearAddr(base.base, base.disp + disp);
+                    }
+                }
+            }
+        }
+        return new LinearAddr(u, 0);
+    }
+
+    private static Iterable<PcodeOpAST> iterable(HighFunction hf) {
+        List<PcodeOpAST> ops = new ArrayList<>();
+        if (hf == null) {
+            return ops;
+        }
+        var it = hf.getPcodeOps();
+        while (it != null && it.hasNext()) {
+            ops.add(it.next());
+        }
+        return ops;
+    }
+
+    private static Varnode unwrapTransparent(Varnode vn, int maxSteps) {
+        Varnode cur = vn;
+        int steps = 0;
+        Set<Varnode> seen = new HashSet<>();
+        while (cur != null && steps++ < maxSteps && seen.add(cur)) {
+            PcodeOp def = cur.getDef();
+            if (def == null || def.getNumInputs() < 1) {
+                return cur;
+            }
+            int opc = def.getOpcode();
+            if (opc == PcodeOp.COPY || opc == PcodeOp.INT_ZEXT || opc == PcodeOp.INT_SEXT) {
+                cur = def.getInput(0);
+                continue;
+            }
+            if (opc == PcodeOp.CAST || opc == PcodeOp.SUBPIECE) {
+                Varnode in0 = def.getInput(0);
+                int inSz = in0 != null ? in0.getSize() : -1;
+                int outSz = cur.getSize();
+                if (inSz > 0 && outSz > 0 && outSz < inSz) {
+                    return cur;
+                }
+                cur = in0;
+                continue;
+            }
+            return cur;
+        }
+        return cur;
+    }
+
+    private static boolean flowsFrom(Varnode candidate, Varnode source, int maxDepth) {
+        if (candidate == null || source == null) {
+            return false;
+        }
+        if (candidate.equals(source)) {
+            return true;
+        }
+        return flowsFromRec(candidate, source, maxDepth, new HashSet<>());
+    }
+
+    private static boolean flowsFromRec(Varnode cur, Varnode source, int depth, Set<Varnode> seen) {
+        if (cur == null || depth < 0 || !seen.add(cur)) {
+            return false;
+        }
+        if (cur.equals(source)) {
+            return true;
+        }
+        PcodeOp def = cur.getDef();
+        if (def == null) {
+            return false;
+        }
+        int opc = def.getOpcode();
+        if (opc == PcodeOp.COPY || opc == PcodeOp.INT_ZEXT || opc == PcodeOp.INT_SEXT) {
+            return flowsFromRec(def.getInput(0), source, depth - 1, seen);
+        }
+        if (opc == PcodeOp.CAST || opc == PcodeOp.SUBPIECE) {
+            Varnode in0 = def.getNumInputs() >= 1 ? def.getInput(0) : null;
+            int inSz = in0 != null ? in0.getSize() : -1;
+            int outSz = cur.getSize();
+            if (inSz > 0 && outSz > 0 && outSz < inSz) {
+                return false;
+            }
+            return flowsFromRec(in0, source, depth - 1, seen);
+        }
+        if (opc == PcodeOp.MULTIEQUAL) {
+            for (int i = 0; i < def.getNumInputs(); i++) {
+                if (flowsFromRec(def.getInput(i), source, depth - 1, seen)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return false;
     }
 
     private PointeeSource derivePointeeSource(Function fn,

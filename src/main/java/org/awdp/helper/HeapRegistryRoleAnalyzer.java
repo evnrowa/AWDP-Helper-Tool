@@ -978,6 +978,19 @@ public final class HeapRegistryRoleAnalyzer {
 					}
 					yield null;
 				}
+				case FREAD -> {
+					// fread(dst, size, nmemb, stream) -> exact bound is size*nmemb.
+					// For the common wrapper/direct cases where one factor is 1, collapse
+					// to the other factor so downstream sink proofs can close the size relation.
+					if (cs.args.size() >= 3) {
+						Varnode dst = cs.args.get(0);
+						Varnode size = cs.args.get(1);
+						Varnode nmemb = cs.args.get(2);
+						Varnode len = freadEffectiveLen(size, nmemb);
+						yield dst != null ? new WriteMemArgs(dst, len) : null;
+					}
+					yield null;
+				}
 				case FGETS -> cs.args.size() >= 2 ? new WriteMemArgs(cs.args.get(0), cs.args.get(1)) : null;
 				case GETS -> cs.args.size() >= 1 ? new WriteMemArgs(cs.args.get(0), null) : null;
 				case GETLINE -> null;
@@ -993,6 +1006,19 @@ public final class HeapRegistryRoleAnalyzer {
 				return null;
 			}
 			return cs.args.get(idx);
+		}
+
+		private static Varnode freadEffectiveLen(Varnode size, Varnode nmemb) {
+			if (size == null || nmemb == null) {
+				return null;
+			}
+			if (size.isConstant() && size.getOffset() == 1) {
+				return nmemb;
+			}
+			if (nmemb.isConstant() && nmemb.getOffset() == 1) {
+				return size;
+			}
+			return null;
 		}
 	}
 
@@ -1697,6 +1723,7 @@ public final class HeapRegistryRoleAnalyzer {
 				default -> null;
 			};
 		}
+
 	}
 
 	static final class RegistryAccess {
