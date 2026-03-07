@@ -391,9 +391,12 @@ public final class HeapRegistryRoleAnalyzer {
 						InputTaintResult lenInput = idxInput != null ? idxInput.trace(wa.len, 2) : null;
 						boolean lenUser = lenInput != null && lenInput.userControlled;
 						String lenSource = lenInput != null ? lenInput.source : null;
+						FunctionRoleFacts.AllocLenRelation allocLenRelation =
+								classifyFreshAllocInitWrite(fn, wa.dst, wa.len, m.registry, cs.callsite, callsites);
+						boolean freshAllocInitLike = allocLenRelation != FunctionRoleFacts.AllocLenRelation.NONE;
 						out.add(new FunctionRoleFacts.EditHit(m.registry, m.idxExpr, idxOrigin, idxTransform, cs.controlFlow, m.quality,
 								wa.dst, wa.len, rw.api, rw.nullWriteKind, rw.nullWriteSource, rw.nullWriteProof, rw.nullWriteQuality,
-								m.derefLevel, lenUser, lenSource, cs.wrapperLenNonZeroGuarded, cs.wrapperLenGuardSemantics, cs.callsite));
+								m.derefLevel, lenUser, lenSource, freshAllocInitLike, allocLenRelation, cs.wrapperLenNonZeroGuarded, cs.wrapperLenGuardSemantics, cs.callsite));
 					}
 				}
 			}
@@ -432,6 +435,115 @@ public final class HeapRegistryRoleAnalyzer {
 		}
 
 		return out;
+	}
+
+	private FunctionRoleFacts.AllocLenRelation classifyFreshAllocInitWrite(Function fn,
+	                                                                      Varnode dst,
+	                                                                      Varnode len,
+	                                                                      HeapRegistry registry,
+	                                                                      Address writeCallsite,
+	                                                                      List<CallsiteFact> callsites) {
+		if (fn == null || dst == null || len == null || registry == null || writeCallsite == null ||
+				callsites == null || callsites.isEmpty() || pointeeFieldResolver == null) {
+			return FunctionRoleFacts.AllocLenRelation.NONE;
+		}
+		var ptrField = pointeeFieldResolver.resolvePtrField(fn, registry, dst);
+		if (ptrField == null || ptrField.idxExpr == null || ptrField.fieldOffset < 0) {
+			return FunctionRoleFacts.AllocLenRelation.NONE;
+		}
+		for (CallsiteFact cs : callsites) {
+			if (cs == null || cs.kind != ApiKind.ALLOC || cs.callsite == null || cs.callsite.compareTo(writeCallsite) > 0) {
+				continue;
+			}
+			Varnode sizeExpr = allocSizeExpr(cs);
+			FunctionRoleFacts.AllocLenRelation rel = classifyAllocLenRelation(len, sizeExpr);
+			if (rel == FunctionRoleFacts.AllocLenRelation.NONE) {
+				continue;
+			}
+			return rel;
+		}
+		return FunctionRoleFacts.AllocLenRelation.NONE;
+	}
+
+	private static boolean relatedValue(Varnode a, Varnode b) {
+		if (a == null || b == null) {
+			return false;
+		}
+		Varnode ua = VarnodeFlowUtil.unwrapTransparent(a, 4);
+		Varnode ub = VarnodeFlowUtil.unwrapTransparent(b, 4);
+		if (ua == null) {
+			ua = a;
+		}
+		if (ub == null) {
+			ub = b;
+		}
+		HighVariable ha = ua.getHigh();
+		HighVariable hb = ub.getHigh();
+		if (ha != null && hb != null && ha.equals(hb)) {
+			return true;
+		}
+		return ua.equals(ub) ||
+				VarnodeFlowUtil.flowsFrom(ua, ub, 4) ||
+				VarnodeFlowUtil.flowsFrom(ub, ua, 4);
+	}
+
+	private static FunctionRoleFacts.AllocLenRelation classifyAllocLenRelation(Varnode lenExpr, Varnode sizeExpr) {
+		if (lenExpr == null || sizeExpr == null) {
+			return FunctionRoleFacts.AllocLenRelation.NONE;
+		}
+		if (relatedValue(lenExpr, sizeExpr)) {
+			return FunctionRoleFacts.AllocLenRelation.EXACT;
+		}
+		Varnode uLen = VarnodeFlowUtil.unwrapTransparent(lenExpr, 4);
+		if (uLen == null) {
+			uLen = lenExpr;
+		}
+		PcodeOp def = uLen.getDef();
+		if (def == null || def.getNumInputs() < 2) {
+			return FunctionRoleFacts.AllocLenRelation.NONE;
+		}
+		Varnode in0 = VarnodeFlowUtil.unwrapTransparent(def.getInput(0), 4);
+		Varnode in1 = VarnodeFlowUtil.unwrapTransparent(def.getInput(1), 4);
+		if (in0 == null) {
+			in0 = def.getInput(0);
+		}
+		if (in1 == null) {
+			in1 = def.getInput(1);
+		}
+		switch (def.getOpcode()) {
+			case PcodeOp.INT_SUB -> {
+				if (relatedValue(in0, sizeExpr) && in1 != null && in1.isConstant()) {
+					long c = in1.getOffset();
+					if (c > 0) {
+						return FunctionRoleFacts.AllocLenRelation.MINUS_CONST;
+					}
+				}
+			}
+			case PcodeOp.INT_ADD -> {
+				if (relatedValue(in0, sizeExpr) && in1 != null && in1.isConstant()) {
+					long c = in1.getOffset();
+					if (c > 0) {
+						return FunctionRoleFacts.AllocLenRelation.PLUS_CONST;
+					}
+					if (c < 0) {
+						return FunctionRoleFacts.AllocLenRelation.MINUS_CONST;
+					}
+				}
+				if (relatedValue(in1, sizeExpr) && in0 != null && in0.isConstant()) {
+					long c = in0.getOffset();
+					if (c > 0) {
+						return FunctionRoleFacts.AllocLenRelation.PLUS_CONST;
+					}
+					if (c < 0) {
+						return FunctionRoleFacts.AllocLenRelation.MINUS_CONST;
+					}
+				}
+			}
+		}
+		if (VarnodeFlowUtil.flowsFrom(uLen, sizeExpr, 4) || VarnodeFlowUtil.flowsFrom(sizeExpr, uLen, 4)) {
+			return FunctionRoleFacts.AllocLenRelation.UNKNOWN;
+		}
+		return FunctionRoleFacts.AllocLenRelation.NONE;
 	}
 
 	private static IndexOrigin analyzeIdxOrigin(Function fn,

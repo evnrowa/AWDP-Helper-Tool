@@ -26,6 +26,14 @@ public final class FunctionRoleFacts {
         DELETE
     }
 
+    public enum AllocLenRelation {
+        NONE,
+        EXACT,
+        MINUS_CONST,
+        PLUS_CONST,
+        UNKNOWN
+    }
+
     public interface RoleHit {
         Role role();
 
@@ -159,6 +167,8 @@ public final class FunctionRoleFacts {
         public final int derefLevel;
         public final boolean lenUserControlled;
         public final String lenControlSource;
+        public final boolean freshAllocInitLike;
+        public final AllocLenRelation allocLenRelation;
         public final boolean wrapperLenNonZeroGuarded;
         public final LenGuardSemantics wrapperLenGuardSemantics;
         public final Address callsite;
@@ -179,6 +189,8 @@ public final class FunctionRoleFacts {
                 int derefLevel,
                 boolean lenUserControlled,
                 String lenControlSource,
+                boolean freshAllocInitLike,
+                AllocLenRelation allocLenRelation,
                 boolean wrapperLenNonZeroGuarded,
                 LenGuardSemantics wrapperLenGuardSemantics,
                 Address callsite) {
@@ -198,6 +210,8 @@ public final class FunctionRoleFacts {
             this.derefLevel = derefLevel;
             this.lenUserControlled = lenUserControlled;
             this.lenControlSource = lenControlSource;
+            this.freshAllocInitLike = freshAllocInitLike;
+            this.allocLenRelation = allocLenRelation != null ? allocLenRelation : AllocLenRelation.NONE;
             this.wrapperLenNonZeroGuarded = wrapperLenNonZeroGuarded;
             this.wrapperLenGuardSemantics = wrapperLenGuardSemantics != null
                     ? wrapperLenGuardSemantics
@@ -261,6 +275,8 @@ public final class FunctionRoleFacts {
                     ", derefLevel=" + derefLevel +
                     ", lenUserControlled=" + lenUserControlled +
                     ", lenControlSource=" + lenControlSource +
+                    ", freshAllocInitLike=" + freshAllocInitLike +
+                    ", allocLenRelation=" + allocLenRelation +
                     ", wrapperLenNonZeroGuarded=" + wrapperLenNonZeroGuarded +
                     ", wrapperLenGuardSemantics=" + wrapperLenGuardSemantics +
                     ", callsite=" + callsite +

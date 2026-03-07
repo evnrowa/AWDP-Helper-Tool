@@ -504,8 +504,19 @@ public final class HeapFindingsAnalyzer {
                         if (eh == null) {
                             continue;
                         }
+                        if (rs.roles.contains(FunctionRoleFacts.Role.ALLOC) && isLenCoupledToAllocSize(rs)
+                                && eh.allocLenRelation != FunctionRoleFacts.AllocLenRelation.PLUS_CONST) {
+                            continue;
+                        }
                         HeapSinkKey sinkKey = HeapSinkKey.forEdit(fn, eh);
-                        if (isLenCoupledToAllocSize(eh, contractResult)) {
+                        FunctionRoleFacts.AllocLenRelation allocRel = resolveFreshAllocInitRelation(eh, rs);
+                        if (allocRel == FunctionRoleFacts.AllocLenRelation.EXACT
+                                || allocRel == FunctionRoleFacts.AllocLenRelation.MINUS_CONST
+                                || allocRel == FunctionRoleFacts.AllocLenRelation.UNKNOWN) {
+                            continue;
+                        }
+                        if (isLenCoupledToAllocSize(eh, contractResult)
+                                && allocRel != FunctionRoleFacts.AllocLenRelation.PLUS_CONST) {
                             continue;
                         }
                         if (isEditLenCoupledToSidecarSize(registry, fn)) {
@@ -891,6 +902,34 @@ public final class HeapFindingsAnalyzer {
             return oc != null && oc.objectSizeExpr != null && HeapContractSupport.relates(wc.lenExpr, oc.objectSizeExpr);
         }
         return false;
+    }
+
+    private static FunctionRoleFacts.AllocLenRelation resolveFreshAllocInitRelation(FunctionRoleFacts.EditHit eh, FnRoleSummary rs) {
+        if (eh == null || rs == null || eh.registry == null || eh.idxExpr == null || eh.lenExpr == null) {
+            return FunctionRoleFacts.AllocLenRelation.NONE;
+        }
+        if (eh.freshAllocInitLike && eh.allocLenRelation != null && eh.allocLenRelation != FunctionRoleFacts.AllocLenRelation.NONE) {
+            return eh.allocLenRelation;
+        }
+        if (rs.allocHits == null || rs.allocHits.isEmpty()) {
+            return FunctionRoleFacts.AllocLenRelation.NONE;
+        }
+        for (FunctionRoleFacts.AllocHit ah : rs.allocHits) {
+            if (ah == null || ah.registry == null || ah.idxExpr == null || ah.allocSizeExpr == null) {
+                continue;
+            }
+            if (!eh.registry.equals(ah.registry)) {
+                continue;
+            }
+            if (!HeapContractSupport.relates(eh.idxExpr, ah.idxExpr)) {
+                continue;
+            }
+            FunctionRoleFacts.AllocLenRelation rel = classifyAllocLenRelation(eh.lenExpr, ah.allocSizeExpr);
+            if (rel != FunctionRoleFacts.AllocLenRelation.NONE) {
+                return rel;
+            }
+        }
+        return FunctionRoleFacts.AllocLenRelation.NONE;
     }
 
     private static boolean isLenCoupledToAllocSize(FunctionRoleFacts.ShowHit sh,
@@ -1293,6 +1332,58 @@ public final class HeapFindingsAnalyzer {
             }
         }
         return null;
+    }
+
+    private static FunctionRoleFacts.AllocLenRelation classifyAllocLenRelation(Varnode lenExpr, Varnode sizeExpr) {
+        if (lenExpr == null || sizeExpr == null) {
+            return FunctionRoleFacts.AllocLenRelation.NONE;
+        }
+        Varnode uLen = VarnodeFlowUtil.unwrapTransparent(lenExpr, 4);
+        Varnode uSize = VarnodeFlowUtil.unwrapTransparent(sizeExpr, 4);
+        if (uLen == null) {
+            uLen = lenExpr;
+        }
+        if (uSize == null) {
+            uSize = sizeExpr;
+        }
+        if (HeapContractSupport.relates(uLen, uSize)) {
+            return FunctionRoleFacts.AllocLenRelation.EXACT;
+        }
+        PcodeOp def = uLen.getDef();
+        if (def == null || def.getNumInputs() < 2) {
+            return FunctionRoleFacts.AllocLenRelation.NONE;
+        }
+        Varnode in0 = VarnodeFlowUtil.unwrapTransparent(def.getInput(0), 4);
+        Varnode in1 = VarnodeFlowUtil.unwrapTransparent(def.getInput(1), 4);
+        if (in0 == null) {
+            in0 = def.getInput(0);
+        }
+        if (in1 == null) {
+            in1 = def.getInput(1);
+        }
+        switch (def.getOpcode()) {
+            case PcodeOp.INT_SUB -> {
+                if (HeapContractSupport.relates(in0, uSize) && in1 != null && in1.isConstant() && in1.getOffset() > 0) {
+                    return FunctionRoleFacts.AllocLenRelation.MINUS_CONST;
+                }
+            }
+            case PcodeOp.INT_ADD -> {
+                if (HeapContractSupport.relates(in0, uSize) && in1 != null && in1.isConstant()) {
+                    return in1.getOffset() >= 0
+                            ? FunctionRoleFacts.AllocLenRelation.PLUS_CONST
+                            : FunctionRoleFacts.AllocLenRelation.MINUS_CONST;
+                }
+                if (HeapContractSupport.relates(in1, uSize) && in0 != null && in0.isConstant()) {
+                    return in0.getOffset() >= 0
+                            ? FunctionRoleFacts.AllocLenRelation.PLUS_CONST
+                            : FunctionRoleFacts.AllocLenRelation.MINUS_CONST;
+                }
+            }
+        }
+        if (HeapContractSupport.relates(uLen, uSize)) {
+            return FunctionRoleFacts.AllocLenRelation.UNKNOWN;
+        }
+        return FunctionRoleFacts.AllocLenRelation.NONE;
     }
 
     private static UnderflowCandidate detectUnderflowFromSize(Varnode lenExpr, Varnode sizeExpr, boolean sizeUserControlled) {

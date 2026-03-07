@@ -109,6 +109,8 @@ public class PointerSliceAnalyzer {
         }
         Varnode arg = callOp.getInput(1);
         StorageLocation loc = resolveStorage(arg, callOp);
+        ParentSlotRef parent = findParentPersistentSlot(arg, new HashSet<>());
+        loc = reclassifyAsFieldFromParent(loc, parent);
         if (TRACE_ARG || DEBUG) {
             System.out.println("[dangling][CALL arg] op=" + callOp);
             System.out.println("  argVn=" + formatVarnode(arg));
@@ -116,6 +118,39 @@ public class PointerSliceAnalyzer {
             System.out.println("  resolved=" + loc);
         }
         return loc;
+    }
+
+    private StorageLocation reclassifyAsFieldFromParent(StorageLocation loc, ParentSlotRef parent) {
+        if (loc == null || parent == null || !parent.isViaFieldDeref()) {
+            return loc;
+        }
+        StorageLocation slot = parent.getSlot();
+        if (slot == null || !isPersistentParentSlot(slot) || loc.getBase() == null || slot.getBase() == null) {
+            return loc;
+        }
+        if (!loc.getBase().equals(slot.getBase())) {
+            return loc;
+        }
+        if (loc.getKind() != StorageLocation.Kind.GLOBAL_ARRAY && loc.getKind() != StorageLocation.Kind.GLOBAL) {
+            return loc;
+        }
+
+        long parentDisp = slot.getKind() == StorageLocation.Kind.GLOBAL_ARRAY ? slot.getDisplacement() : slot.getOffset();
+        long childDisp = loc.getKind() == StorageLocation.Kind.GLOBAL_ARRAY ? loc.getDisplacement() : loc.getOffset();
+        if (childDisp < parentDisp) {
+            return loc;
+        }
+        long fieldOff = childDisp - parentDisp;
+        if (fieldOff == 0) {
+            return loc;
+        }
+        return new StorageLocation(
+                StorageLocation.Kind.FIELD,
+                slot.getBase(),
+                fieldOff,
+                slot.getIndexRegister(),
+                slot.getScale(),
+                parentDisp);
     }
 
     public ParentSlotRef findParentPersistentSlotForArgument(PcodeOpAST callOp) {
@@ -537,7 +572,13 @@ public class PointerSliceAnalyzer {
             return false;
         }
         StorageLocation.Kind kind = loc.getKind();
-        return kind == StorageLocation.Kind.GLOBAL_PTR || kind == StorageLocation.Kind.GLOBAL_ARRAY;
+        if (kind == StorageLocation.Kind.GLOBAL_PTR) {
+            return loc.getOffset() == 0;
+        }
+        if (kind == StorageLocation.Kind.GLOBAL_ARRAY) {
+            return loc.getDisplacement() == 0;
+        }
+        return false;
     }
 
     /**

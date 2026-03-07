@@ -850,10 +850,27 @@ public final class HeapPointeeLayoutAnalyzer {
 
         PointeeLayoutGuess build() {
             List<PointeeLayoutGuess.FieldGuess> fields = new ArrayList<>();
+            LayoutGuess.OffsetDescriptor size = pickBest(sizeByOffset, sizeCounts);
+            LayoutGuess.OffsetDescriptor used = pickBest(usedByOffset, usedCounts);
+
+            Set<Long> excludedPtrOffsets = new HashSet<>();
+            if (size != null && ptrCounts.containsKey(size.absoluteOffset)) {
+                int ptrVotes = ptrCounts.getOrDefault(size.absoluteOffset, 0);
+                int sizeVotes = sizeCounts.getOrDefault(size.absoluteOffset, 0);
+                int lenVotes = sizeLenUseCounts.getOrDefault(size.absoluteOffset, 0);
+                if (lenVotes > 0 || sizeVotes >= ptrVotes) {
+                    excludedPtrOffsets.add(size.absoluteOffset);
+                } else {
+                    size = pickBestExcluding(sizeByOffset, sizeCounts, Set.of(size.absoluteOffset));
+                }
+            }
 
             List<Long> ptrOffsets = new ArrayList<>(ptrCounts.keySet());
             ptrOffsets.sort(Long::compareTo);
             for (Long off : ptrOffsets) {
+                if (excludedPtrOffsets.contains(off)) {
+                    continue;
+                }
                 LayoutGuess.OffsetDescriptor od = ptrByOffset.get(off);
                 fields.add(new PointeeLayoutGuess.FieldGuess(
                         off,
@@ -862,7 +879,6 @@ public final class HeapPointeeLayoutAnalyzer {
                         ptrCounts.getOrDefault(off, 1)));
             }
 
-            LayoutGuess.OffsetDescriptor size = pickBest(sizeByOffset, sizeCounts);
             if (size != null) {
                 fields.add(new PointeeLayoutGuess.FieldGuess(
                         size.absoluteOffset,
@@ -871,7 +887,6 @@ public final class HeapPointeeLayoutAnalyzer {
                         sizeCounts.getOrDefault(size.absoluteOffset, 1)));
             }
 
-            LayoutGuess.OffsetDescriptor used = pickBest(usedByOffset, usedCounts);
             if (used != null) {
                 fields.add(new PointeeLayoutGuess.FieldGuess(
                         used.absoluteOffset,
@@ -933,6 +948,27 @@ public final class HeapPointeeLayoutAnalyzer {
                 }
             }
             return candidates.get(bestOff);
+        }
+
+        private static LayoutGuess.OffsetDescriptor pickBestExcluding(Map<Long, LayoutGuess.OffsetDescriptor> candidates,
+                                                                      Map<Long, Integer> counts,
+                                                                      Set<Long> excluded) {
+            if (candidates.isEmpty()) {
+                return null;
+            }
+            long bestOff = Long.MIN_VALUE;
+            int bestCount = Integer.MIN_VALUE;
+            for (Long off : candidates.keySet()) {
+                if (excluded != null && excluded.contains(off)) {
+                    continue;
+                }
+                int count = counts.getOrDefault(off, 0);
+                if (count > bestCount || (count == bestCount && (bestOff == Long.MIN_VALUE || off < bestOff))) {
+                    bestCount = count;
+                    bestOff = off;
+                }
+            }
+            return bestOff != Long.MIN_VALUE ? candidates.get(bestOff) : null;
         }
 
         private static Long pickBestLong(Map<Long, Integer> counts) {
