@@ -44,7 +44,7 @@ import java.util.Set;
  * - No symbolic execution.
  * - Only backward slicing from a sink's len varnode.
  */
-public final class LenUserControlAnalyzer {
+public final class LenUserControlAnalyzer implements AutoCloseable {
 
     private static final boolean LEN_DEBUG = Boolean.getBoolean("awdp.len.debug");
 
@@ -1791,6 +1791,19 @@ public final class LenUserControlAnalyzer {
                 decompCache.put(entry, null);
             }
             return null;
+        }
+    }
+
+    @Override
+    public void close() {
+        decompCache.clear();
+        stackLayoutCache.clear();
+        if (decomp != null) {
+            try {
+                decomp.dispose();
+            } catch (Throwable ignored) {
+                // Best-effort cleanup.
+            }
         }
     }
 

@@ -391,11 +391,13 @@ public final class HeapRegistryRoleAnalyzer {
 						InputTaintResult lenInput = idxInput != null ? idxInput.trace(wa.len, 2) : null;
 						boolean lenUser = lenInput != null && lenInput.userControlled;
 						String lenSource = lenInput != null ? lenInput.source : null;
+						var ptrField = pointeeFieldResolver != null ? pointeeFieldResolver.resolvePtrField(fn, m.registry, wa.dst) : null;
+						long dstFieldOffset = ptrField != null ? ptrField.fieldOffset : -1;
 						FunctionRoleFacts.AllocLenRelation allocLenRelation =
-								classifyFreshAllocInitWrite(fn, wa.dst, wa.len, m.registry, cs.callsite, callsites);
+								classifyFreshAllocInitWrite(fn, hf, wa.dst, wa.len, m.registry, cs.callsite, callsites);
 						boolean freshAllocInitLike = allocLenRelation != FunctionRoleFacts.AllocLenRelation.NONE;
 						out.add(new FunctionRoleFacts.EditHit(m.registry, m.idxExpr, idxOrigin, idxTransform, cs.controlFlow, m.quality,
-								wa.dst, wa.len, rw.api, rw.nullWriteKind, rw.nullWriteSource, rw.nullWriteProof, rw.nullWriteQuality,
+								wa.dst, dstFieldOffset, wa.len, rw.api, rw.nullWriteKind, rw.nullWriteSource, rw.nullWriteProof, rw.nullWriteQuality,
 								m.derefLevel, lenUser, lenSource, freshAllocInitLike, allocLenRelation, cs.wrapperLenNonZeroGuarded, cs.wrapperLenGuardSemantics, cs.callsite));
 					}
 				}
@@ -438,13 +440,14 @@ public final class HeapRegistryRoleAnalyzer {
 	}
 
 	private FunctionRoleFacts.AllocLenRelation classifyFreshAllocInitWrite(Function fn,
+	                                                                      HighFunction hf,
 	                                                                      Varnode dst,
 	                                                                      Varnode len,
 	                                                                      HeapRegistry registry,
 	                                                                      Address writeCallsite,
 	                                                                      List<CallsiteFact> callsites) {
 		if (fn == null || dst == null || len == null || registry == null || writeCallsite == null ||
-				callsites == null || callsites.isEmpty() || pointeeFieldResolver == null) {
+				callsites == null || callsites.isEmpty() || pointeeFieldResolver == null || hf == null) {
 			return FunctionRoleFacts.AllocLenRelation.NONE;
 		}
 		var ptrField = pointeeFieldResolver.resolvePtrField(fn, registry, dst);
@@ -455,6 +458,9 @@ public final class HeapRegistryRoleAnalyzer {
 			if (cs == null || cs.kind != ApiKind.ALLOC || cs.callsite == null || cs.callsite.compareTo(writeCallsite) > 0) {
 				continue;
 			}
+			if (cs.ret == null || !allocStoredIntoSamePointeeField(fn, hf, registry, ptrField, cs.ret, cs.callsite, writeCallsite)) {
+				continue;
+			}
 			Varnode sizeExpr = allocSizeExpr(cs);
 			FunctionRoleFacts.AllocLenRelation rel = classifyAllocLenRelation(len, sizeExpr);
 			if (rel == FunctionRoleFacts.AllocLenRelation.NONE) {
@@ -463,6 +469,42 @@ public final class HeapRegistryRoleAnalyzer {
 			return rel;
 		}
 		return FunctionRoleFacts.AllocLenRelation.NONE;
+	}
+
+	private boolean allocStoredIntoSamePointeeField(Function fn,
+	                                                HighFunction hf,
+	                                                HeapRegistry registry,
+	                                                PointeeFieldAccessResolver.ResolvedFieldAccess ptrField,
+	                                                Varnode allocRet,
+	                                                Address allocCallsite,
+	                                                Address writeCallsite) {
+		if (fn == null || hf == null || registry == null || ptrField == null || allocRet == null ||
+				allocCallsite == null || writeCallsite == null || pointeeFieldResolver == null) {
+			return false;
+		}
+		Iterator<PcodeOpAST> it = hf.getPcodeOps();
+		while (it != null && it.hasNext()) {
+			PcodeOpAST op = it.next();
+			if (op == null || op.getOpcode() != PcodeOp.STORE || op.getNumInputs() < 3) {
+				continue;
+			}
+			Address at = op.getSeqnum() != null ? op.getSeqnum().getTarget() : null;
+			if (at == null || at.compareTo(allocCallsite) < 0 || at.compareTo(writeCallsite) > 0) {
+				continue;
+			}
+			Varnode valVn = op.getInput(2);
+			if (!VarnodeFlowUtil.flowsFrom(VarnodeFlowUtil.unwrapTransparent(valVn, 2), allocRet, 2)) {
+				continue;
+			}
+			var storedField = pointeeFieldResolver.resolveFieldStoreAddress(fn, registry, op.getInput(1));
+			if (storedField == null || storedField.idxExpr == null || storedField.fieldOffset != ptrField.fieldOffset) {
+				continue;
+			}
+			if (relatedValue(storedField.idxExpr, ptrField.idxExpr)) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private static boolean relatedValue(Varnode a, Varnode b) {

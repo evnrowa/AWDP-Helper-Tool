@@ -3,6 +3,8 @@ package org.awdp.helper;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Comparator;
 
 import ghidra.framework.model.DomainFolder;
 import ghidra.framework.model.Project;
@@ -25,14 +27,18 @@ import ghidra.app.util.opinion.LoadResults;
 public class ProgramLoader {
 
     private final File binary;
+    private final Object consumer = new Object();
     private Project project;
+    private LoadResults<Program> loadResults;
+    private Program program;
+    private File tempDir;
 
     public ProgramLoader(File binary) {
         this.binary = binary;
     }
 
     public Program loadProgram() throws Exception {
-        File tempDir = Files.createTempDirectory("dangling-uaf-ghidra").toFile();
+        tempDir = Files.createTempDirectory("dangling-uaf-ghidra").toFile();
         ProjectLocator locator = new ProjectLocator(tempDir.getAbsolutePath(), "tempProject");
         // creates a transient headless project that lives under the temp directory
         DefaultProjectManager projectManager = new DefaultProjectManager() { };
@@ -41,9 +47,8 @@ public class ProgramLoader {
         DomainFolder root = data.getRootFolder();
 
         MessageLog log = new MessageLog();
-        LoadResults<Program> results =
-                AutoImporter.importByUsingBestGuess(binary, project, root.getPathname(), null, log, TaskMonitor.DUMMY);
-        Program program = results.getPrimaryDomainObject();
+        loadResults = AutoImporter.importByUsingBestGuess(binary, project, root.getPathname(), null, log, TaskMonitor.DUMMY);
+        program = loadResults.getPrimaryDomainObject(consumer);
         Msg.info(this, "Imported program: " + program.getName());
         analyzeProgram(program);
         return program;
@@ -61,8 +66,45 @@ public class ProgramLoader {
     }
 
     public void close() {
+        if (loadResults != null) {
+            try {
+                loadResults.release(consumer);
+            } catch (Throwable ignored) {
+                // Best-effort cleanup.
+            }
+            try {
+                loadResults.close();
+            } catch (Throwable ignored) {
+                // Best-effort cleanup.
+            }
+            loadResults = null;
+            program = null;
+        } else if (program != null) {
+            try {
+                program.release(consumer);
+            } catch (Throwable ignored) {
+                // Best-effort cleanup.
+            }
+            program = null;
+        }
         if (project != null) {
-            project.close();
+            try {
+                project.close();
+            } finally {
+                project = null;
+            }
+        }
+        if (tempDir != null) {
+            try {
+                Files.walk(tempDir.toPath())
+                        .sorted(Comparator.reverseOrder())
+                        .map(Path::toFile)
+                        .forEach(File::delete);
+            } catch (IOException ignored) {
+                // Temp cleanup is best-effort.
+            } finally {
+                tempDir = null;
+            }
         }
     }
 }

@@ -41,38 +41,39 @@ public final class SemanticsAnalysisStage {
             new org.awdp.helper.analysis.StackCopyOverflowAnalyzer(program, sliceAnalyzer, copyRegistry);
 
         ResultModel model = new ResultModel();
+        try {
 
-        // Free() family (dangling pointer).
-        for (FreeCallLocator.FreeCallSite site : callsites.freeCalls) {
-            ResultModel.Finding finding = danglingAnalyzer.analyze(site, ctx.monitor);
-            if (finding != null) {
-                // DECISION-layer source of truth for dangling pointer patchability is typed-details.
-                // If canPatch=false (e.g., DROP: already nullified / escaped / non-constant stride),
-                // we must not generate PatchPlans, otherwise selector may waste arena budget on NOOPs.
-                if (finding.details instanceof DanglingPointerDetails dp && !dp.canPatch) {
-                    finding.patchPlan = null;
-                    finding.patchRejectReason = dp.eligibilityReason != null && !dp.eligibilityReason.isBlank()
-                            ? dp.eligibilityReason
-                            : (dp.eligibilityLevel != null ? ("eligibility=" + dp.eligibilityLevel) : "not patchable");
-                } else {
-                    PatchPlanningStage.PlanResult attempt = patchPlanningStage.planDanglingPointer(program, ctx.binary, site, finding.storageLocation);
-                    finding.patchPlan = attempt != null ? attempt.plan : null;
-                    finding.patchRejectReason = (attempt != null && attempt.plan == null) ? attempt.reason : null;
-                    if (attempt != null && attempt.plan != null) {
-                        StorageLocation.Kind k = finding.storageLocation != null
-                                ? finding.storageLocation.getKind()
-                                : StorageLocation.Kind.UNKNOWN;
-                        boolean isTry = attempt.reason != null && attempt.reason.endsWith("_TRY");
-                        finding.patchConfidence = isTry ? "try" : "safe";
-                        finding.patchWarning = isTry ? "slot/address maybe wrong" : null;
-                        if (DebugFlags.PATCH_DEBUG) {
-                            System.err.println("[patch] type=DANGLING_POINTER kind=" + k + " -> " + (isTry ? "TRY patch" : "SAFE patch"));
+            // Free() family (dangling pointer).
+            for (FreeCallLocator.FreeCallSite site : callsites.freeCalls) {
+                ResultModel.Finding finding = danglingAnalyzer.analyze(site, ctx.monitor);
+                if (finding != null) {
+                    // DECISION-layer source of truth for dangling pointer patchability is typed-details.
+                    // If canPatch=false (e.g., DROP: already nullified / escaped / non-constant stride),
+                    // we must not generate PatchPlans, otherwise selector may waste arena budget on NOOPs.
+                    if (finding.details instanceof DanglingPointerDetails dp && !dp.canPatch) {
+                        finding.patchPlan = null;
+                        finding.patchRejectReason = dp.eligibilityReason != null && !dp.eligibilityReason.isBlank()
+                                ? dp.eligibilityReason
+                                : (dp.eligibilityLevel != null ? ("eligibility=" + dp.eligibilityLevel) : "not patchable");
+                    } else {
+                        PatchPlanningStage.PlanResult attempt = patchPlanningStage.planDanglingPointer(program, ctx.binary, site, finding.storageLocation);
+                        finding.patchPlan = attempt != null ? attempt.plan : null;
+                        finding.patchRejectReason = (attempt != null && attempt.plan == null) ? attempt.reason : null;
+                        if (attempt != null && attempt.plan != null) {
+                            StorageLocation.Kind k = finding.storageLocation != null
+                                    ? finding.storageLocation.getKind()
+                                    : StorageLocation.Kind.UNKNOWN;
+                            boolean isTry = attempt.reason != null && attempt.reason.endsWith("_TRY");
+                            finding.patchConfidence = isTry ? "try" : "safe";
+                            finding.patchWarning = isTry ? "slot/address maybe wrong" : null;
+                            if (DebugFlags.PATCH_DEBUG) {
+                                System.err.println("[patch] type=DANGLING_POINTER kind=" + k + " -> " + (isTry ? "TRY patch" : "SAFE patch"));
+                            }
                         }
                     }
+                    model.addFinding(finding);
                 }
-                model.addFinding(finding);
             }
-        }
 
         // Printf family (format-string).
         for (org.awdp.helper.PrintfCallLocator.PrintfCallSite site : callsites.printfCalls) {
@@ -645,7 +646,10 @@ public final class SemanticsAnalysisStage {
         }
 
         addMemcpyRiskWarnings(model);
-        return model;
+            return model;
+        } finally {
+            memcpyAnalyzer.close();
+        }
     }
 
 

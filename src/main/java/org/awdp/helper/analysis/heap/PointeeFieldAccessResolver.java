@@ -47,6 +47,10 @@ public final class PointeeFieldAccessResolver {
         return resolveFieldLoad(fn, reg, expr, true, new HashSet<>(), 0);
     }
 
+    public ResolvedFieldAccess resolveFieldStoreAddress(Function fn, HeapRegistry reg, Varnode addrExpr) {
+        return parseFieldAddress(fn, reg, addrExpr, null);
+    }
+
     private ResolvedFieldAccess resolveFieldLoad(Function fn,
                                                  HeapRegistry reg,
                                                  Varnode value,

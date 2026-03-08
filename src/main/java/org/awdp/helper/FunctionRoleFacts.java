@@ -158,6 +158,7 @@ public final class FunctionRoleFacts {
         public final ControlFlowContext controlFlow;
         public final EvidenceQuality evidenceQuality;
         public final Varnode dstExpr;
+        public final long dstFieldOffset;
         public final Varnode lenExpr;
         public final CanonicalApi writeApi;
         public final NullWriteKind nullWriteKind;
@@ -180,6 +181,7 @@ public final class FunctionRoleFacts {
                 ControlFlowContext controlFlow,
                 EvidenceQuality evidenceQuality,
                 Varnode dstExpr,
+                long dstFieldOffset,
                 Varnode lenExpr,
                 CanonicalApi writeApi,
                 NullWriteKind nullWriteKind,
@@ -201,6 +203,7 @@ public final class FunctionRoleFacts {
             this.controlFlow = controlFlow;
             this.evidenceQuality = evidenceQuality;
             this.dstExpr = dstExpr;
+            this.dstFieldOffset = dstFieldOffset;
             this.lenExpr = lenExpr;
             this.writeApi = writeApi;
             this.nullWriteKind = nullWriteKind != null ? nullWriteKind : NullWriteKind.NONE;
@@ -269,6 +272,7 @@ public final class FunctionRoleFacts {
                     ", controlFlow=" + controlFlow +
                     ", evidenceQuality=" + evidenceQuality +
                     ", dstExpr=" + dstExpr +
+                    ", dstFieldOffset=" + dstFieldOffset +
                     ", lenExpr=" + lenExpr +
                     ", writeApi=" + writeApi +
                     ", nullWriteKind=" + nullWriteKind +

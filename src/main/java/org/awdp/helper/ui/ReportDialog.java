@@ -99,7 +99,7 @@ public class ReportDialog extends JDialog {
         JPanel summaryPanel = buildSummary(result);
         root.add(summaryPanel, BorderLayout.CENTER);
 
-        JPanel rawPanel = buildRawJson(result.getJson());
+        JPanel rawPanel = buildRawJson(result);
         root.add(rawPanel, BorderLayout.SOUTH);
 
         add(root, BorderLayout.CENTER);
@@ -1534,7 +1534,7 @@ public class ReportDialog extends JDialog {
         patchSelectedButton.setEnabled(any);
     }
 
-    private JPanel buildRawJson(String json) {
+    private JPanel buildRawJson(AnalysisRunner.Result result) {
         JPanel panel = new JPanel(new BorderLayout(4, 4));
         panel.setOpaque(false);
         JPanel header = new JPanel(new BorderLayout(6, 6));
@@ -1543,7 +1543,7 @@ public class ReportDialog extends JDialog {
         label.setFont(label.getFont().deriveFont(Font.BOLD));
         header.add(label, BorderLayout.WEST);
         JButton copy = new JButton("Copy JSON");
-        copy.addActionListener(e -> copyToClipboard(json));
+        copy.addActionListener(e -> copyToClipboard(result != null ? result.getJson() : null));
         JButton toggle = new JButton("Show JSON");
         JPanel right = new JPanel();
         right.setOpaque(false);
@@ -1554,8 +1554,7 @@ public class ReportDialog extends JDialog {
         header.add(right, BorderLayout.EAST);
         panel.add(header, BorderLayout.NORTH);
 
-        String pretty = prettyPrintJsonForDisplay(json);
-        JTextArea area = new JTextArea(pretty);
+        JTextArea area = new JTextArea();
         area.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
         area.setEditable(false);
         area.setLineWrap(true);
@@ -1568,6 +1567,11 @@ public class ReportDialog extends JDialog {
         scroll.setVisible(false);
         toggle.addActionListener(e -> {
             boolean now = !scroll.isVisible();
+            if (now && area.getText().isEmpty()) {
+                String json = result != null ? result.getJson() : null;
+                area.setText(prettyPrintJsonForDisplay(json));
+                area.setCaretPosition(0);
+            }
             scroll.setVisible(now);
             toggle.setText(now ? "Hide JSON" : "Show JSON");
             panel.revalidate();

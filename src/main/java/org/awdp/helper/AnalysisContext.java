@@ -90,7 +90,7 @@ public final class AnalysisContext {
      * They must NOT affect legacy detectors, reports, or smoke harness outputs.
      */
     public void attachHeapCallsiteFacts(List<CallsiteFact> facts) {
-        this.heapCallsiteFacts = facts;
+        this.heapCallsiteFacts = immutableList(facts);
     }
 
     /**
@@ -99,7 +99,7 @@ public final class AnalysisContext {
      * They must NOT affect legacy detectors, reports, or smoke harness outputs.
      */
     public void attachHeapFunctionRoleFacts(List<FunctionRoleFacts> facts) {
-        this.heapFunctionRoleFacts = facts;
+        this.heapFunctionRoleFacts = immutableList(facts);
     }
 
     /**
@@ -107,7 +107,7 @@ public final class AnalysisContext {
      * Non-registry heap write facts are analysis-only.
      */
     public void attachHeapNonRegistryWriteHits(List<NonRegistryWriteHit> hits) {
-        this.heapNonRegistryWriteHits = hits;
+        this.heapNonRegistryWriteHits = immutableList(hits);
     }
 
     /**
@@ -115,7 +115,7 @@ public final class AnalysisContext {
      * Growable helper facts are analysis-only.
      */
     public void attachHeapGrowableInputFacts(List<GrowableInputFact> facts) {
-        this.heapGrowableInputFacts = facts;
+        this.heapGrowableInputFacts = immutableList(facts);
     }
 
     /**
@@ -124,7 +124,7 @@ public final class AnalysisContext {
      * They must NOT affect legacy detectors, reports, or smoke harness outputs.
      */
     public void attachHeapGuardFacts(List<GuardFacts> facts) {
-        this.heapGuardFacts = facts;
+        this.heapGuardFacts = immutableList(facts);
     }
 
     /**
@@ -133,7 +133,7 @@ public final class AnalysisContext {
      * They must NOT affect legacy detectors, reports, or smoke harness outputs.
      */
     public void attachHeapLayoutGuesses(List<LayoutGuess> guesses) {
-        this.heapLayoutGuesses = guesses;
+        this.heapLayoutGuesses = immutableList(guesses);
     }
 
     /**
@@ -142,7 +142,7 @@ public final class AnalysisContext {
      * They must NOT affect legacy detectors, reports, or smoke harness outputs.
      */
     public void attachHeapPointeeLayoutGuesses(List<PointeeLayoutGuess> guesses) {
-        this.heapPointeeLayoutGuesses = guesses;
+        this.heapPointeeLayoutGuesses = immutableList(guesses);
     }
 
     /**
@@ -151,7 +151,7 @@ public final class AnalysisContext {
      * They must NOT affect legacy detectors, reports, or outputs.
      */
     public void attachHeapClosureResults(List<SemanticClosureResult> results) {
-        this.heapClosureResults = results;
+        this.heapClosureResults = immutableList(results);
     }
 
     /**
@@ -160,73 +160,73 @@ public final class AnalysisContext {
      * They must NOT affect legacy detectors, reports, or outputs.
      */
     public void attachHeapFindings(List<Finding> findings) {
-        this.heapFindings = findings;
+        this.heapFindings = immutableList(findings);
     }
 
     /**
      * Read-only access for GUI/inspection.
      *
-     * <p>Returned list is a defensive snapshot and must not be mutated by callers.
+     * <p>Returned list is immutable and must not be mutated by callers.
      */
     public List<CallsiteFact> getHeapCallsiteFacts() {
-        return heapCallsiteFacts != null ? List.copyOf(heapCallsiteFacts) : List.of();
+        return heapCallsiteFacts != null ? heapCallsiteFacts : List.of();
     }
 
     /**
      * Read-only access for GUI/inspection.
      *
-     * <p>Returned list is a defensive snapshot and must not be mutated by callers.
+     * <p>Returned list is immutable and must not be mutated by callers.
      */
     public List<FunctionRoleFacts> getHeapFunctionRoleFacts() {
-        return heapFunctionRoleFacts != null ? List.copyOf(heapFunctionRoleFacts) : List.of();
+        return heapFunctionRoleFacts != null ? heapFunctionRoleFacts : List.of();
     }
 
     /**
      * Read-only access for GUI/inspection.
      */
     public List<NonRegistryWriteHit> getHeapNonRegistryWriteHits() {
-        return heapNonRegistryWriteHits != null ? List.copyOf(heapNonRegistryWriteHits) : List.of();
+        return heapNonRegistryWriteHits != null ? heapNonRegistryWriteHits : List.of();
     }
 
     /**
      * Read-only access for GUI/inspection.
      */
     public List<GrowableInputFact> getHeapGrowableInputFacts() {
-        return heapGrowableInputFacts != null ? List.copyOf(heapGrowableInputFacts) : List.of();
+        return heapGrowableInputFacts != null ? heapGrowableInputFacts : List.of();
     }
 
     /**
      * Read-only access for GUI/inspection.
      *
-     * <p>Returned list is a defensive snapshot and must not be mutated by callers.
+     * <p>Returned list is immutable and must not be mutated by callers.
      */
     public List<GuardFacts> getHeapGuardFacts() {
-        return heapGuardFacts != null ? List.copyOf(heapGuardFacts) : List.of();
+        return heapGuardFacts != null ? heapGuardFacts : List.of();
     }
 
     /**
      * Read-only access for GUI/inspection.
      *
-     * <p>Returned list is a defensive snapshot and must not be mutated by callers.
+     * <p>Returned list is immutable and must not be mutated by callers.
      */
     public List<LayoutGuess> getHeapLayoutGuesses() {
-        return heapLayoutGuesses != null ? List.copyOf(heapLayoutGuesses) : List.of();
+        return heapLayoutGuesses != null ? heapLayoutGuesses : List.of();
     }
 
     /**
      * Read-only access for GUI/inspection.
      */
     public List<PointeeLayoutGuess> getHeapPointeeLayoutGuesses() {
-        return heapPointeeLayoutGuesses != null ? List.copyOf(heapPointeeLayoutGuesses) : List.of();
+        return heapPointeeLayoutGuesses != null ? heapPointeeLayoutGuesses : List.of();
     }
 
     /**
      * Read-only access for GUI/inspection.
      *
-     * <p>Returned list is a defensive snapshot and must not be mutated by callers.
+     * <p>Returned list is immutable and must not be mutated by callers.
      */
     public List<SemanticClosureResult> getHeapClosureResults() {
-        return heapClosureResults != null ? List.copyOf(heapClosureResults) : List.of();
+        return heapClosureResults != null ? heapClosureResults : List.of();
     }
 
     /**
@@ -238,6 +238,10 @@ public final class AnalysisContext {
      */
     public @Nullable List<Finding> getHeapFindings() {
         return heapFindings;
+    }
+
+    private static <T> List<T> immutableList(List<T> values) {
+        return values != null ? List.copyOf(values) : List.of();
     }
 
     /**

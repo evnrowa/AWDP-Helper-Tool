@@ -25,6 +25,13 @@ Linux/macOS：
 ./bin/awdp-helper-tool.sh [args...]
 ```
 
+如需控制内存上限或追加 JVM 参数，可设置：
+
+```bash
+AWDP_MAX_HEAP=1G ./bin/awdp-helper-tool.sh
+AWDP_JAVA_OPTS="--add-opens=java.base/java.net=ALL-UNNAMED" ./bin/awdp-helper-tool.sh
+```
+
 Windows：
 
 ```bat

@@ -56,7 +56,8 @@ if "%GHIDRA_HOME%"=="" (
   exit /b 2
 )
 
-set "JVM_OPTS=-Xmx4G -Dghidra.home=%GHIDRA_HOME%"
+if "%AWDP_MAX_HEAP%"=="" set "AWDP_MAX_HEAP=2G"
+set "JVM_OPTS=-Xmx%AWDP_MAX_HEAP% -Dghidra.home=%GHIDRA_HOME%"
 set "JVM_OPTS=%JVM_OPTS% --add-opens=java.base/java.lang=ALL-UNNAMED"
 set "JVM_OPTS=%JVM_OPTS% --add-opens=java.base/java.lang.reflect=ALL-UNNAMED"
 set "JVM_OPTS=%JVM_OPTS% --add-opens=java.base/java.io=ALL-UNNAMED"
@@ -64,6 +65,7 @@ set "JVM_OPTS=%JVM_OPTS% --add-opens=java.base/java.nio=ALL-UNNAMED"
 set "JVM_OPTS=%JVM_OPTS% --add-opens=java.base/java.util=ALL-UNNAMED"
 set "JVM_OPTS=%JVM_OPTS% --add-opens=java.desktop/java.awt=ALL-UNNAMED"
 set "JVM_OPTS=%JVM_OPTS% --add-opens=java.desktop/javax.swing=ALL-UNNAMED"
+if not "%AWDP_JAVA_OPTS%"=="" set "JVM_OPTS=%JVM_OPTS% %AWDP_JAVA_OPTS%"
 
 "%JAVA_BIN%" %JVM_OPTS% -jar "%TOOL_ROOT%\lib\awdp-helper-tool-all.jar" %*
 

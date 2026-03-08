@@ -34,13 +34,11 @@ public class AnalysisRunner {
 
     public static class Result {
         private final ResultModel model;
-        private final String json;
         private final AnalysisContext ctx;
+        private final String json;
 
         public Result(ResultModel model, String json) {
-            this.model = model;
-            this.json = json;
-            this.ctx = null;
+            this(model, json, null);
         }
 
         public Result(ResultModel model, String json, AnalysisContext ctx) {
@@ -152,13 +150,21 @@ public class AnalysisRunner {
             }
 
             progress(progressListener, 95, "Generating report");
-            ByteArrayOutputStream jsonOut = new ByteArrayOutputStream();
-            new JsonReportWriter().write(model, jsonOut);
-            String json = jsonOut.toString(StandardCharsets.UTF_8);
+            String json = toJson(model);
             progress(progressListener, 100, "Analysis complete");
             return new Result(model, json, ctx);
         } finally {
             loaded.loader.close();
+        }
+    }
+
+    private static String toJson(ResultModel model) {
+        try {
+            ByteArrayOutputStream jsonOut = new ByteArrayOutputStream();
+            new JsonReportWriter().write(model, jsonOut);
+            return jsonOut.toString(StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            throw new IllegalStateException("Failed to generate analysis JSON", e);
         }
     }
 

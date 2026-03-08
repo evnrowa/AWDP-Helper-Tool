@@ -32,7 +32,7 @@ import java.util.Set;
  *
  * This class only detects and reports; it performs no patching.
  */
-public class MemcpySafetyAnalyzer {
+public class MemcpySafetyAnalyzer implements AutoCloseable {
 
     private static final boolean LEN_DEBUG = Boolean.getBoolean("awdp.len.debug");
     private static final int LEN_PARAM_BACKTRACE_DEPTH = Integer.getInteger("awdp.len.paramDepth", 4);
@@ -837,6 +837,18 @@ public class MemcpySafetyAnalyzer {
             return hf;
         } catch (Throwable t) {
             return null;
+        }
+    }
+
+    @Override
+    public void close() {
+        decompCache.clear();
+        if (decomp != null) {
+            try {
+                decomp.dispose();
+            } catch (Throwable ignored) {
+                // Best-effort cleanup.
+            }
         }
     }
 

@@ -159,7 +159,7 @@ if [[ -z "$GHIDRA_HOME" ]]; then
 fi
 
 JVM_OPTS=(
-  "-Xmx4G"
+  "-Xmx${AWDP_MAX_HEAP:-2G}"
   "-Dghidra.home=$GHIDRA_HOME"
   "--add-opens=java.base/java.lang=ALL-UNNAMED"
   "--add-opens=java.base/java.lang.reflect=ALL-UNNAMED"
@@ -169,5 +169,11 @@ JVM_OPTS=(
   "--add-opens=java.desktop/java.awt=ALL-UNNAMED"
   "--add-opens=java.desktop/javax.swing=ALL-UNNAMED"
 )
+
+if [[ -n "${AWDP_JAVA_OPTS:-}" ]]; then
+  # shellcheck disable=SC2206
+  EXTRA_JVM_OPTS=( ${AWDP_JAVA_OPTS} )
+  JVM_OPTS+=("${EXTRA_JVM_OPTS[@]}")
+fi
 
 exec "$JAVA_BIN" "${JVM_OPTS[@]}" -jar "$TOOL_ROOT/lib/awdp-helper-tool-all.jar" "$@"
