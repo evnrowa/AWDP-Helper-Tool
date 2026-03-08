@@ -33,6 +33,9 @@ public final class EhFramePatchExecutor implements PatchExecutor {
         if (plan.kind == PatchPlan.Kind.PRINTF_FORCE_STRING || plan.kind == PatchPlan.Kind.PRINTF_REWRITE_PERCENT_S) {
             return new PrintfAutoPatcher().applyPatch(originalElf, plan);
         }
+        if (plan.kind == PatchPlan.Kind.STARTUP_SECCOMP_FILTER) {
+            return new SeccompStartupAutoPatcher().applyPatch(originalElf, plan);
+        }
         if (plan.kind == PatchPlan.Kind.READ_CLAMP_IMM ||
                 plan.kind == PatchPlan.Kind.GETS_TO_READ ||
                 plan.kind == PatchPlan.Kind.SCANF_S_TO_READ ||

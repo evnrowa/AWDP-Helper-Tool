@@ -162,8 +162,8 @@ final class PatchChainManager {
 
     private static long patchInstanceIdFree(PatchPlan plan) {
         long z = 0xF001_0000_0000_0000L;
-        z ^= (long) plan.kind.ordinal();
-        z ^= (long) plan.mode.ordinal() << 8;
+        z ^= PatchPlan.stableKindCode(plan.kind);
+        z ^= PatchPlan.stableStoreModeCode(plan.mode) << 8;
         z ^= plan.hookElfVaddr;
         z ^= plan.resumeElfVaddr << 1;
         z ^= plan.freeElfVaddr << 2;
@@ -180,7 +180,7 @@ final class PatchChainManager {
 
     private static long patchInstanceIdPrintf(PatchPlan plan) {
         long z = 0xF002_0000_0000_0000L;
-        z ^= (long) plan.kind.ordinal();
+        z ^= PatchPlan.stableKindCode(plan.kind);
         z ^= plan.hookElfVaddr;
         z ^= plan.resumeElfVaddr << 1;
         z ^= plan.printfElfVaddr << 2;
@@ -189,7 +189,7 @@ final class PatchChainManager {
 
     private static long patchInstanceIdOverflow(PatchPlan plan) {
         long z = 0xF003_0000_0000_0000L;
-        z ^= (long) plan.kind.ordinal();
+        z ^= PatchPlan.stableKindCode(plan.kind);
         z ^= plan.hookElfVaddr;
         z ^= plan.resumeElfVaddr << 1;
         z ^= (long) plan.bufSize << 32;

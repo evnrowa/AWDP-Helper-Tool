@@ -560,6 +560,13 @@ tasks.register('runFormatStringSmokeHarness', JavaExec) {
     mainClass = 'org.awdp.helper.harness.FormatStringSmokeHarness'
 }
 
+tasks.register('runSeccompStartupSmokeHarness', JavaExec) {
+    group = 'verification'
+    description = 'Run SeccompStartupSmokeHarness: plan/apply startup seccomp patch for a target ELF'
+    classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
+    mainClass = 'org.awdp.helper.harness.SeccompStartupSmokeHarness'
+}
+
 tasks.register('functionalCheck') {
     group = 'verification'
     description = 'Run full functional regression suite (all auto-runnable harnesses)'

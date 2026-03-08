@@ -2,6 +2,7 @@ package org.awdp.helper;
 
 import ghidra.program.model.address.Address;
 import ghidra.program.model.lang.Register;
+import org.awdp.helper.patch.startup.SeccompFilterSpec;
 
 /**
  * Describes a single trampoline-based patch that replaces a call to free(ptr)
@@ -70,7 +71,8 @@ public class PatchPlan {
          * (dst_size-1), writes a NUL terminator, clears DF (cld) before any REP string ops, and
          * returns the original dst pointer in RAX.
          */
-        STRCPY_CLAMP_REPMOVSB
+        STRCPY_CLAMP_REPMOVSB,
+        STARTUP_SECCOMP_FILTER
     }
 
     public enum StoreClearMode {
@@ -78,6 +80,12 @@ public class PatchPlan {
         BY_BASE_OFFSET,
         BY_STACK_INDEX,
         BY_GLOBAL_PTR
+    }
+
+    public enum StartupCallKind {
+        NONE,
+        DIRECT_REL32,
+        INDIRECT_RIP_SLOT
     }
 
     public final Kind kind;
@@ -115,6 +123,11 @@ public class PatchPlan {
     public final int clampImmOffset;        // READ_CLAMP_IMM: immediate offset in instruction bytes
     public final int clampImmSize;          // READ_CLAMP_IMM: immediate size in bytes (4 or 8)
     public final long getsScanfBufElfVaddr; // GETS/SCANF: buffer address materialized via RIP (global) if needed (0 if stack)
+    public final StartupCallKind startupCallKind; // STARTUP_SECCOMP_FILTER: original startup handoff call form
+    public final long startupCallTargetElfVaddr; // STARTUP_SECCOMP_FILTER: direct startup handoff target
+    public final long startupCallMemorySlotElfVaddr; // STARTUP_SECCOMP_FILTER: indirect startup handoff slot (e.g. GOT)
+    public final byte[] startupOverwrittenBytes; // STARTUP_SECCOMP_FILTER: saved prologue bytes when entry-call hook is unavailable
+    public final SeccompFilterSpec seccompFilterSpec; // STARTUP_SECCOMP_FILTER: selected syscall filter configuration
 
     public PatchPlan(Kind kind,
                      Address hookAddress,
@@ -151,6 +164,88 @@ public class PatchPlan {
                      int clampImmOffset,
                      int clampImmSize,
                      long getsScanfBufElfVaddr) {
+        this(kind,
+                hookAddress,
+                resumeAddress,
+                hookInstructionLength,
+                imageBase,
+                addressDelta,
+                hookElfVaddr,
+                resumeElfVaddr,
+                freeElfVaddr,
+                shellcodeElfVaddr,
+                shellcodeSizeBytes,
+                idxExpressionRegister,
+                idxLiveRegister,
+                mode,
+                storeBaseRegister,
+                storeSymbolElfVaddr,
+                rbpDisp,
+                idxWidthBits,
+                baseSymbolElfVaddr,
+                globalPtrElfVaddr,
+                clearWidthBytes,
+                globalBaseAddress,
+                scale,
+                ehFrameShellcode,
+                loadSegment,
+                freeTarget,
+                printfElfVaddr,
+                bufSize,
+                bufLocation,
+                stackDisp,
+                globalBufElfVaddr,
+                clampInsnElfVaddr,
+                clampImmOffset,
+                clampImmSize,
+                getsScanfBufElfVaddr,
+                StartupCallKind.NONE,
+                0,
+                0,
+                null,
+                null);
+    }
+
+    public PatchPlan(Kind kind,
+                     Address hookAddress,
+                     Address resumeAddress,
+                     int hookInstructionLength,
+                     long imageBase,
+                     long addressDelta,
+                     long hookElfVaddr,
+                     long resumeElfVaddr,
+                     long freeElfVaddr,
+                     long shellcodeElfVaddr,
+                     int shellcodeSizeBytes,
+                     Register idxExpressionRegister,
+                     Register idxLiveRegister,
+                     StoreClearMode mode,
+                     Register storeBaseRegister,
+                     long storeSymbolElfVaddr,
+                     int rbpDisp,
+                     int idxWidthBits,
+                     long baseSymbolElfVaddr,
+                     long globalPtrElfVaddr,
+                     int clearWidthBytes,
+                     long globalBaseAddress,
+                     int scale,
+                     Address ehFrameShellcode,
+                     ProgramHeader loadSegment,
+                     Address freeTarget,
+                     long printfElfVaddr,
+                     int bufSize,
+                     String bufLocation,
+                     int stackDisp,
+                     long globalBufElfVaddr,
+                     long clampInsnElfVaddr,
+                     int clampImmOffset,
+                     int clampImmSize,
+                     long getsScanfBufElfVaddr,
+                     StartupCallKind startupCallKind,
+                     long startupCallTargetElfVaddr,
+                     long startupCallMemorySlotElfVaddr,
+                     byte[] startupOverwrittenBytes,
+                     SeccompFilterSpec seccompFilterSpec) {
         this.kind = kind;
         this.hookAddress = hookAddress;
         this.resumeAddress = resumeAddress;
@@ -186,6 +281,11 @@ public class PatchPlan {
         this.clampImmOffset = clampImmOffset;
         this.clampImmSize = clampImmSize;
         this.getsScanfBufElfVaddr = getsScanfBufElfVaddr;
+        this.startupCallKind = startupCallKind != null ? startupCallKind : StartupCallKind.NONE;
+        this.startupCallTargetElfVaddr = startupCallTargetElfVaddr;
+        this.startupCallMemorySlotElfVaddr = startupCallMemorySlotElfVaddr;
+        this.startupOverwrittenBytes = startupOverwrittenBytes != null ? startupOverwrittenBytes.clone() : null;
+        this.seccompFilterSpec = seccompFilterSpec;
     }
 
     PatchPlan(PatchPlan other) {
@@ -223,7 +323,12 @@ public class PatchPlan {
                 other.clampInsnElfVaddr,
                 other.clampImmOffset,
                 other.clampImmSize,
-                other.getsScanfBufElfVaddr);
+                other.getsScanfBufElfVaddr,
+                other.startupCallKind,
+                other.startupCallTargetElfVaddr,
+                other.startupCallMemorySlotElfVaddr,
+                other.startupOverwrittenBytes,
+                other.seccompFilterSpec);
 
         this.selectionStatus = other.selectionStatus;
         this.dropReason = other.dropReason;
@@ -236,5 +341,47 @@ public class PatchPlan {
 
         this.mergedCandidates = other.mergedCandidates;
         this.mergedFromCandidates = other.mergedFromCandidates;
+    }
+
+    static long stableKindCode(Kind kind) {
+        if (kind == null) {
+            return 0;
+        }
+        return switch (kind) {
+            case FREE_SLOT_CLEAR -> 0;
+            case PRINTF_FORCE_STRING -> 1;
+            case PRINTF_REWRITE_PERCENT_S -> 2;
+            case READ_CLAMP_IMM -> 3;
+            case GETS_TO_READ -> 4;
+            case SCANF_S_TO_READ -> 5;
+            case SCANF_WIDTH_LIMIT -> 6;
+            case MEMCPY_CLAMP_IMM -> 7;
+            case MEMCPY_CLAMP_LEN -> 8;
+            case STRCPY_CLAMP_REPMOVSB -> 9;
+            case STARTUP_SECCOMP_FILTER -> 10;
+        };
+    }
+
+    static long stableStoreModeCode(StoreClearMode mode) {
+        if (mode == null) {
+            return 0;
+        }
+        return switch (mode) {
+            case BY_INDEX -> 0;
+            case BY_BASE_OFFSET -> 1;
+            case BY_STACK_INDEX -> 2;
+            case BY_GLOBAL_PTR -> 3;
+        };
+    }
+
+    static long stableStartupCallKindCode(StartupCallKind kind) {
+        if (kind == null) {
+            return 0;
+        }
+        return switch (kind) {
+            case NONE -> 0;
+            case DIRECT_REL32 -> 1;
+            case INDIRECT_RIP_SLOT -> 2;
+        };
     }
 }

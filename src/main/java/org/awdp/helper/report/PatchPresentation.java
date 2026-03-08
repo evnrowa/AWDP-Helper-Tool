@@ -5,6 +5,7 @@ import org.awdp.helper.*;
 
 import ghidra.program.model.address.Address;
 import ghidra.program.model.lang.Register;
+import org.awdp.helper.patch.startup.SeccompFilterSpec;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -20,6 +21,9 @@ public final class PatchPresentation {
         }
         if (plan.kind == PatchPlan.Kind.PRINTF_FORCE_STRING || plan.kind == PatchPlan.Kind.PRINTF_REWRITE_PERCENT_S) {
             return "printf(\"%s\", buf)";
+        }
+        if (plan.kind == PatchPlan.Kind.STARTUP_SECCOMP_FILTER) {
+            return "install seccomp-bpf startup filter";
         }
         if (plan.kind == PatchPlan.Kind.READ_CLAMP_IMM) {
             return "read(..., buf, " + plan.bufSize + ") (clamped)";
@@ -71,6 +75,13 @@ public final class PatchPresentation {
         if (plan.kind == PatchPlan.Kind.PRINTF_FORCE_STRING || plan.kind == PatchPlan.Kind.PRINTF_REWRITE_PERCENT_S) {
             return "Format source: non-constant pointer";
         }
+        if (plan.kind == PatchPlan.Kind.STARTUP_SECCOMP_FILTER) {
+            SeccompFilterSpec spec = plan.seccompFilterSpec;
+            String action = spec != null ? spec.action().name() : "UNKNOWN";
+            int count = spec != null ? spec.blockedSyscalls().size() : 0;
+            String hookKind = plan.startupCallKind != null ? plan.startupCallKind.name() : "NONE";
+            return "Startup filter: " + count + " blocked syscall(s), action=" + action + ", hook=" + hookKind;
+        }
         if (plan.kind == PatchPlan.Kind.READ_CLAMP_IMM ||
                 plan.kind == PatchPlan.Kind.GETS_TO_READ ||
                 plan.kind == PatchPlan.Kind.SCANF_S_TO_READ ||
@@ -105,6 +116,10 @@ public final class PatchPresentation {
         String shell = fmt(plan.ehFrameShellcode);
         String resume = fmt(plan.resumeAddress);
         String n = plan.shellcodeSizeBytes > 0 ? String.valueOf(plan.shellcodeSizeBytes) : "?";
+        if (plan.kind == PatchPlan.Kind.STARTUP_SECCOMP_FILTER) {
+            return "Injects " + n + " bytes into .eh_frame\n" +
+                    "Startup hook: " + hook + " \u2192 " + shell + " \u2192 " + resume;
+        }
         return "Injects " + n + " bytes into .eh_frame\n" +
                 "Jump: " + hook + " \u2192 " + shell + " \u2192 " + resume;
     }

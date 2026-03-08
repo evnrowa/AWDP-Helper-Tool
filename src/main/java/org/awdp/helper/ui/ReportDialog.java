@@ -6,13 +6,16 @@ import org.awdp.helper.model.ResultModel;
 import org.awdp.helper.*;
 
 import org.awdp.helper.report.PatchPresentation;
+import org.awdp.helper.patch.startup.SeccompFilterSpec;
 
 import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Dimension;
 import java.awt.Font;
+import java.awt.FlowLayout;
 import java.io.File;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.List;
 import java.util.Map;
@@ -29,6 +32,7 @@ import javax.swing.JTextArea;
 import javax.swing.SwingConstants;
 import javax.swing.JButton;
 import javax.swing.JCheckBox;
+import javax.swing.JComboBox;
 import javax.swing.JTabbedPane;
 import javax.swing.JOptionPane;
 import javax.swing.border.EmptyBorder;
@@ -130,9 +134,15 @@ public class ReportDialog extends JDialog {
         JPanel header = new JPanel(new BorderLayout(6, 6));
         header.setOpaque(false);
         header.add(buildPatchPlanSummaryPanel(model, findings, safeAutoPatches, reviewRequired, unpatchable), BorderLayout.CENTER);
+        JPanel actions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+        actions.setOpaque(false);
+        JButton installSeccomp = new JButton("Install seccomp-bpf");
+        installSeccomp.addActionListener(e -> openStartupSeccompDialog(result, installSeccomp));
+        actions.add(installSeccomp);
         JButton copyFindings = new JButton("Copy findings");
         copyFindings.addActionListener(e -> copyToClipboard(formatReport(model)));
-        header.add(copyFindings, BorderLayout.EAST);
+        actions.add(copyFindings);
+        header.add(actions, BorderLayout.EAST);
         panel.add(header, BorderLayout.NORTH);
 
         List<ResultModel.RiskWarning> warnings = model != null ? model.getRiskWarnings() : null;
@@ -1090,6 +1100,176 @@ public class ReportDialog extends JDialog {
             return "runtime clamp/guard support for more cases";
         }
         return "planner support for this storage form, or add a runtime guard";
+    }
+
+    private void openStartupSeccompDialog(AnalysisRunner.Result result, JButton triggerButton) {
+        AnalysisContext ctx = result != null ? result.getContext() : null;
+        if (binary == null) {
+            JOptionPane.showMessageDialog(
+                    this,
+                    "Startup seccomp patch requires a target ELF binary.",
+                    "Seccomp patch unavailable",
+                    JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+
+        JPanel panel = new JPanel();
+        panel.setLayout(new BoxLayout(panel, BoxLayout.Y_AXIS));
+        panel.setBorder(new EmptyBorder(8, 8, 8, 8));
+
+        JTextArea intro = new JTextArea("Select syscall numbers to block at program startup.");
+        intro.setEditable(false);
+        intro.setOpaque(false);
+        intro.setLineWrap(true);
+        intro.setWrapStyleWord(true);
+        intro.setBorder(new EmptyBorder(0, 0, 8, 0));
+        panel.add(intro);
+
+        JPanel commonPanel = new JPanel();
+        commonPanel.setLayout(new BoxLayout(commonPanel, BoxLayout.Y_AXIS));
+        commonPanel.setOpaque(false);
+        LinkedHashMap<SeccompChoice, JCheckBox> boxes = new LinkedHashMap<>();
+        for (SeccompChoice choice : commonSeccompChoices()) {
+            JCheckBox box = new JCheckBox(choice.label + " (" + choice.number + ")");
+            box.setOpaque(false);
+            if (choice.defaultSelected) {
+                box.setSelected(true);
+            }
+            boxes.put(choice, box);
+            commonPanel.add(box);
+        }
+        JScrollPane scroll = new JScrollPane(commonPanel);
+        scroll.setPreferredSize(new Dimension(320, 180));
+        panel.add(scroll);
+
+        JPanel quickActions = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 6));
+        quickActions.setOpaque(false);
+        JButton selectCommon = new JButton("Select common");
+        selectCommon.addActionListener(e -> {
+            for (Map.Entry<SeccompChoice, JCheckBox> entry : boxes.entrySet()) {
+                entry.getValue().setSelected(entry.getKey().defaultSelected);
+            }
+        });
+        JButton clearAll = new JButton("Clear all");
+        clearAll.addActionListener(e -> {
+            for (JCheckBox box : boxes.values()) {
+                box.setSelected(false);
+            }
+        });
+        quickActions.add(selectCommon);
+        quickActions.add(clearAll);
+        panel.add(quickActions);
+
+        JTextField extraField = new JTextField();
+        extraField.setColumns(24);
+        JPanel extraRow = new JPanel(new BorderLayout(8, 0));
+        extraRow.setOpaque(false);
+        extraRow.setBorder(new EmptyBorder(4, 0, 0, 0));
+        extraRow.add(new JLabel("Additional syscall numbers:"), BorderLayout.NORTH);
+        extraRow.add(extraField, BorderLayout.CENTER);
+        panel.add(extraRow);
+
+        JComboBox<String> actionCombo = new JComboBox<>(new String[]{"Return EPERM", "Kill process"});
+        JPanel actionRow = new JPanel(new BorderLayout(8, 0));
+        actionRow.setOpaque(false);
+        actionRow.setBorder(new EmptyBorder(8, 0, 0, 0));
+        actionRow.add(new JLabel("Action:"), BorderLayout.NORTH);
+        actionRow.add(actionCombo, BorderLayout.CENTER);
+        panel.add(actionRow);
+
+        int choice = JOptionPane.showConfirmDialog(
+                this,
+                panel,
+                "Install seccomp-bpf",
+                JOptionPane.OK_CANCEL_OPTION,
+                JOptionPane.PLAIN_MESSAGE);
+        if (choice != JOptionPane.OK_OPTION) {
+            return;
+        }
+
+        List<Integer> syscalls = new ArrayList<>();
+        for (Map.Entry<SeccompChoice, JCheckBox> entry : boxes.entrySet()) {
+            if (entry.getValue().isSelected()) {
+                syscalls.add(entry.getKey().number);
+            }
+        }
+        try {
+            syscalls.addAll(parseAdditionalSyscalls(extraField.getText()));
+        } catch (IllegalArgumentException ex) {
+            JOptionPane.showMessageDialog(this, ex.getMessage(), "Invalid syscall list", JOptionPane.ERROR_MESSAGE);
+            return;
+        }
+        SeccompFilterSpec.Action action = actionCombo.getSelectedIndex() == 1
+                ? SeccompFilterSpec.Action.KILL_PROCESS
+                : SeccompFilterSpec.Action.ERRNO_EPERM;
+        SeccompFilterSpec spec = new SeccompFilterSpec(syscalls, action);
+        if (spec.isEmpty()) {
+            JOptionPane.showMessageDialog(this, "Select at least one syscall number.", "No syscalls selected", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+
+        try {
+            PatchPlan plan = UiPatchFacade.planStartupSeccomp(ctx, binary, spec);
+            runPatchAsync(plan, triggerButton);
+        } catch (Exception ex) {
+            JOptionPane.showMessageDialog(
+                    this,
+                    "Failed to build seccomp patch: " + ex.getMessage(),
+                    "Seccomp patch unavailable",
+                    JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    private List<Integer> parseAdditionalSyscalls(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return List.of();
+        }
+        ArrayList<Integer> out = new ArrayList<>();
+        String[] parts = raw.split(",");
+        for (String part : parts) {
+            String trimmed = part != null ? part.trim() : "";
+            if (trimmed.isEmpty()) {
+                continue;
+            }
+            try {
+                int nr = Integer.parseInt(trimmed);
+                if (nr < 0) {
+                    throw new NumberFormatException("negative");
+                }
+                out.add(nr);
+            } catch (NumberFormatException ex) {
+                throw new IllegalArgumentException("Invalid syscall number: " + trimmed);
+            }
+        }
+        return out;
+    }
+
+    private static List<SeccompChoice> commonSeccompChoices() {
+        return List.of(
+                new SeccompChoice("open", 2, true),
+                new SeccompChoice("openat", 257, true),
+                new SeccompChoice("openat2", 437, true),
+                new SeccompChoice("execve", 59, true),
+                new SeccompChoice("execveat", 322, true),
+                new SeccompChoice("ptrace", 101, false),
+                new SeccompChoice("sendfile", 40, false),
+                new SeccompChoice("splice", 275, false),
+                new SeccompChoice("copy_file_range", 326, false),
+                new SeccompChoice("process_vm_readv", 310, false),
+                new SeccompChoice("process_vm_writev", 311, false)
+        );
+    }
+
+    private static final class SeccompChoice {
+        final String label;
+        final int number;
+        final boolean defaultSelected;
+
+        private SeccompChoice(String label, int number, boolean defaultSelected) {
+            this.label = label;
+            this.number = number;
+            this.defaultSelected = defaultSelected;
+        }
     }
 
     private void runPatchAsync(PatchPlan plan, JButton button) {

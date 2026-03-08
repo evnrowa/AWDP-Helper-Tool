@@ -1,5 +1,6 @@
 package org.awdp.helper;
 import org.awdp.helper.evidence.*;
+import org.awdp.helper.patch.startup.SeccompFilterSpec;
 
 import java.io.File;
 import java.io.IOException;
@@ -121,6 +122,28 @@ public final class UiPatchFacade {
 
     public static String buildInjectedPayloadReport(File patchedElf, List<PatchPlan> plans) {
         return RejectedPatchPreview.buildReport(patchedElf, plans, RejectedPatchPreview.Mode.SELECTED_ONLY);
+    }
+
+    public static PatchPlan planStartupSeccomp(AnalysisContext ctx, File binary, SeccompFilterSpec spec) throws IOException {
+        if (binary == null) {
+            throw new IOException("missing binary");
+        }
+        ProgramLoader loader = new ProgramLoader(binary);
+        try {
+            GhidraBootstrap.initializeHeadless();
+            SeccompStartupPatchPlanner.PlanResult plan =
+                    new SeccompStartupPatchPlanner().buildPlan(loader.loadProgram(), binary, spec);
+            if (plan == null || plan.plan == null) {
+                throw new IOException(plan != null && plan.reason != null ? plan.reason : "failed to build seccomp startup patch");
+            }
+            return plan.plan;
+        } catch (IOException ioe) {
+            throw ioe;
+        } catch (Exception ex) {
+            throw new IOException(ex.getMessage() != null ? ex.getMessage() : "failed to build seccomp startup patch", ex);
+        } finally {
+            loader.close();
+        }
     }
 
     private static ApplyResult map(PatchResult r) {

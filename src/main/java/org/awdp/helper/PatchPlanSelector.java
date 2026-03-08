@@ -708,6 +708,10 @@ final class PatchPlanSelector {
         if (p.kind == PatchPlan.Kind.READ_CLAMP_IMM) {
             return new ArenaCostEstimate(0, 0, 0, 0, 0, true, true, true, 0, 0);
         }
+        if (p.kind == PatchPlan.Kind.STARTUP_SECCOMP_FILTER) {
+            int bodySize = Math.max(0, p.shellcodeSizeBytes);
+            return estimateSingleEntryArenaBytes(currentElf, ehFrame, bounds, bodySize);
+        }
 
         if (p.kind == PatchPlan.Kind.MEMCPY_CLAMP_LEN ||
             p.kind == PatchPlan.Kind.SCANF_WIDTH_LIMIT ||
@@ -756,7 +760,7 @@ final class PatchPlanSelector {
     private static StorageKey nullKeyForIdentity(PatchPlan p) {
         // For non-deduped patches, provide a unique map key per plan.
         // We use hook+resume+kind to be deterministic and avoid collisions.
-        long base = p.hookElfVaddr ^ (p.resumeElfVaddr << 1) ^ ((long) (p.kind != null ? p.kind.ordinal() : 0) << 48);
+        long base = p.hookElfVaddr ^ (p.resumeElfVaddr << 1) ^ (PatchPlan.stableKindCode(p.kind) << 48);
         return new StorageKey(base, 0, 0);
     }
 
@@ -840,6 +844,10 @@ final class PatchPlanSelector {
         // Note: READ_CLAMP_IMM may not use the arena (instruction rewrite), so we return 0.
         if (p.kind == PatchPlan.Kind.READ_CLAMP_IMM) {
             return 0;
+        }
+        if (p.kind == PatchPlan.Kind.STARTUP_SECCOMP_FILTER) {
+            int body = p.shellcodeSizeBytes;
+            return body > 0 ? align16(16 + body) : 0;
         }
 
         int body = p.shellcodeSizeBytes;

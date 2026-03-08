@@ -171,6 +171,7 @@ final class RejectedPatchPreview {
         return plan.kind == PatchPlan.Kind.FREE_SLOT_CLEAR ||
                 plan.kind == PatchPlan.Kind.PRINTF_FORCE_STRING ||
                 plan.kind == PatchPlan.Kind.PRINTF_REWRITE_PERCENT_S ||
+                plan.kind == PatchPlan.Kind.STARTUP_SECCOMP_FILTER ||
                 plan.kind == PatchPlan.Kind.MEMCPY_CLAMP_LEN ||
                 plan.kind == PatchPlan.Kind.SCANF_WIDTH_LIMIT ||
             plan.kind == PatchPlan.Kind.GETS_TO_READ ||
@@ -279,6 +280,9 @@ final class RejectedPatchPreview {
             // 26 bytes by design.
             return PrintfAutoPatcher.previewPrintfPercentSRewriteSizeBytes();
         }
+        if (plan.kind == PatchPlan.Kind.STARTUP_SECCOMP_FILTER) {
+            return Math.max(0, plan.shellcodeSizeBytes);
+        }
         if (plan.kind == PatchPlan.Kind.FREE_SLOT_CLEAR && plan.mode == PatchPlan.StoreClearMode.BY_GLOBAL_PTR) {
             return FreeCallAutoPatcher.previewGlobalPtrBodySizeBytes(plan);
         }
@@ -316,6 +320,16 @@ final class RejectedPatchPreview {
             // Re-implement the minimal decoding logic used by PrintfAutoPatcher: it needs the original call target.
             long callTargetVaddr = decodeCallRel32Target(elf, plan.hookElfVaddr);
             return PrintfAutoPatcher.previewPrintfPercentSRewriteBytes(shellVaddr, callTargetVaddr, plan.resumeElfVaddr);
+        }
+        if (plan.kind == PatchPlan.Kind.STARTUP_SECCOMP_FILTER) {
+            return SeccompStartupAutoPatcher.X64Shellcode.buildSeccompStartupStub(
+                    shellVaddr,
+                    plan.startupCallKind,
+                    plan.startupCallTargetElfVaddr,
+                    plan.startupCallMemorySlotElfVaddr,
+                    plan.resumeElfVaddr,
+                    plan.startupOverwrittenBytes,
+                    plan.seccompFilterSpec);
         }
         if (plan.kind == PatchPlan.Kind.GETS_TO_READ || plan.kind == PatchPlan.Kind.SCANF_S_TO_READ) {
             return StackOverflowAutoPatcher.previewChainedBodyBytes(plan, shellVaddr, 0);

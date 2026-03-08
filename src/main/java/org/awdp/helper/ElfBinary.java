@@ -46,6 +46,7 @@ public final class ElfBinary {
 
     public final Path path;
     public final int eType;
+    public final long entryVaddr;
     public final long phoff;
     public final int phentsize;
     public final int phnum;
@@ -58,6 +59,7 @@ public final class ElfBinary {
 
     private ElfBinary(Path path,
                       int eType,
+                      long entryVaddr,
                       long phoff,
                       int phentsize,
                       int phnum,
@@ -69,6 +71,7 @@ public final class ElfBinary {
                       List<Section> sections) {
         this.path = path;
         this.eType = eType;
+        this.entryVaddr = entryVaddr;
         this.phoff = phoff;
         this.phentsize = phentsize;
         this.phnum = phnum;
@@ -103,6 +106,7 @@ public final class ElfBinary {
             ehdr.flip();
             int eType = Short.toUnsignedInt(ehdr.getShort(0x10));
             int eMachine = Short.toUnsignedInt(ehdr.getShort(0x12));
+            long eEntry = ehdr.getLong(0x18);
             if (eMachine != EM_X86_64) {
                 throw new IOException("unsupported machine (need x86-64)");
             }
@@ -117,7 +121,7 @@ public final class ElfBinary {
 
             List<ProgramHeader> phdrs = readProgramHeaders(ch, ePhoff, ePhentsize, ePhnum);
             List<Section> sections = readSections(ch, eShoff, eShentsize, eShnum, eShstrndx);
-            return new ElfBinary(path, eType, ePhoff, ePhentsize, ePhnum, eShoff, eShentsize, eShnum, eShstrndx, phdrs, sections);
+            return new ElfBinary(path, eType, eEntry, ePhoff, ePhentsize, ePhnum, eShoff, eShentsize, eShnum, eShstrndx, phdrs, sections);
         }
     }
 
