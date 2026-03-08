@@ -584,27 +584,39 @@ public final class HeapFactsPanel extends JPanel {
     }
 
     private static String renderInferredStruct(LayoutGuess lg, HeapRegistry reg) {
-        if (lg == null || reg == null || !lg.isValid() || reg.entryKind != HeapRegistry.EntryKind.DESCRIPTOR_STRUCT) {
+        if (reg == null || reg.entryKind != HeapRegistry.EntryKind.DESCRIPTOR_STRUCT) {
+            return "";
+        }
+        Long ptrHint = metadataLong(reg, HeapRegistry.META_DESCRIPTOR_PTR_OFFSET_HINT);
+        Long sizeHint = metadataLong(reg, HeapRegistry.META_DESCRIPTOR_SIZE_OFFSET_HINT);
+        boolean useHints = ptrHint != null && sizeHint != null &&
+                (lg == null || !lg.isValid() || lg.confidence == LayoutGuess.Confidence.LOW || lg.sizeOffset == null);
+        if (!useHints && (lg == null || !lg.isValid())) {
             return "";
         }
 
         List<InferredField> fields = new ArrayList<>();
-        fields.add(new InferredField(lg.ptrOffset.absoluteOffset, "void *", "ptr", "guessed pointer field"));
-        if (lg.sizeOffset != null) {
-            fields.add(new InferredField(lg.sizeOffset.absoluteOffset, "size_t", "size",
-                    "guessed length field; consistency=" + lg.sizeConsistency));
-        }
-        if (lg.usedOffset != null) {
-            fields.add(new InferredField(lg.usedOffset.absoluteOffset, "uint8_t", "used",
-                    "guessed flag field; width uncertain"));
+        if (useHints) {
+            fields.add(new InferredField(ptrHint, "void *", "ptr", "detector-derived pointer field hint"));
+            fields.add(new InferredField(sizeHint, "size_t", "size", "detector-derived length field hint"));
+        } else {
+            fields.add(new InferredField(lg.ptrOffset.absoluteOffset, "void *", "ptr", "guessed pointer field"));
+            if (lg.sizeOffset != null) {
+                fields.add(new InferredField(lg.sizeOffset.absoluteOffset, "size_t", "size",
+                        "guessed length field; consistency=" + lg.sizeConsistency));
+            }
+            if (lg.usedOffset != null) {
+                fields.add(new InferredField(lg.usedOffset.absoluteOffset, "uint8_t", "used",
+                        "guessed flag field; width uncertain"));
+            }
         }
         fields.sort(Comparator.comparingLong(f -> f.offset));
 
         String structName = "guessed_" + sanitizeStructName(normalizeRegistryBaseName(reg.baseName)) + "_entry";
         StringBuilder sb = new StringBuilder();
         sb.append("kind: descriptor_struct\n");
-        sb.append("confidence: ").append(lg.confidence).append("\n");
-        sb.append("sizeConsistency: ").append(lg.sizeConsistency).append("\n\n");
+        sb.append("confidence: ").append(useHints ? LayoutGuess.Confidence.LOW : lg.confidence).append("\n");
+        sb.append("sizeConsistency: ").append(useHints ? LayoutGuess.SizeConsistency.WEAK_MATCH : lg.sizeConsistency).append("\n\n");
         sb.append("struct ").append(structName).append(" {\n");
 
         long cursor = 0;
@@ -720,19 +732,43 @@ public final class HeapFactsPanel extends JPanel {
             sb.append('}');
             return sb.toString();
         }
-        if (lg != null && reg != null && reg.entryKind == HeapRegistry.EntryKind.DESCRIPTOR_STRUCT && lg.isValid()) {
+        Long ptrHint = metadataLong(reg, HeapRegistry.META_DESCRIPTOR_PTR_OFFSET_HINT);
+        Long sizeHint = metadataLong(reg, HeapRegistry.META_DESCRIPTOR_SIZE_OFFSET_HINT);
+        boolean useHints = reg != null && reg.entryKind == HeapRegistry.EntryKind.DESCRIPTOR_STRUCT &&
+                ptrHint != null && sizeHint != null &&
+                (lg == null || !lg.isValid() || lg.confidence == LayoutGuess.Confidence.LOW || lg.sizeOffset == null);
+        if (reg != null && reg.entryKind == HeapRegistry.EntryKind.DESCRIPTOR_STRUCT && (useHints || (lg != null && lg.isValid()))) {
             StringBuilder sb = new StringBuilder("entry{");
-            sb.append("+0x").append(Long.toHexString(lg.ptrOffset.absoluteOffset)).append(" ptr");
-            if (lg.sizeOffset != null) {
-                sb.append(", +0x").append(Long.toHexString(lg.sizeOffset.absoluteOffset)).append(" size");
+            long ptrOff = useHints ? ptrHint : lg.ptrOffset.absoluteOffset;
+            Long sizeOff = useHints ? sizeHint : (lg.sizeOffset != null ? lg.sizeOffset.absoluteOffset : null);
+            Long usedOff = useHints ? null : (lg.usedOffset != null ? lg.usedOffset.absoluteOffset : null);
+            if (sizeOff != null && sizeOff < ptrOff) {
+                sb.append("+0x").append(Long.toHexString(sizeOff)).append(" size");
+                sb.append(", +0x").append(Long.toHexString(ptrOff)).append(" ptr");
+            } else {
+                sb.append("+0x").append(Long.toHexString(ptrOff)).append(" ptr");
+                if (sizeOff != null) {
+                    sb.append(", +0x").append(Long.toHexString(sizeOff)).append(" size");
+                }
             }
-            if (lg.usedOffset != null) {
-                sb.append(", +0x").append(Long.toHexString(lg.usedOffset.absoluteOffset)).append(" used");
+            if (usedOff != null) {
+                sb.append(", +0x").append(Long.toHexString(usedOff)).append(" used");
             }
             sb.append('}');
             return sb.toString();
         }
         return "";
+    }
+
+    private static Long metadataLong(HeapRegistry reg, String key) {
+        if (reg == null || reg.metadata == null) {
+            return null;
+        }
+        Object v = reg.metadata.get(key);
+        if (v instanceof Number n) {
+            return n.longValue();
+        }
+        return null;
     }
 
     private static long approximateFieldWidth(String type) {

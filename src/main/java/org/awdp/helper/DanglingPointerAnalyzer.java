@@ -61,6 +61,7 @@ public class DanglingPointerAnalyzer {
         }
         PointerSliceAnalyzer.ParentSlotRef parentSlotRef = sliceAnalyzer.findParentPersistentSlotForArgument(site.callOp);
         StorageLocation parentSlot = parentSlotRef != null ? parentSlotRef.getSlot() : null;
+        storage = promoteChildFieldStorage(storage, parentSlotRef);
         boolean childFieldOfPersistentSlot = parentSlotRef != null &&
                 parentSlotRef.isViaFieldDeref() &&
                 parentSlot != null &&
@@ -326,6 +327,45 @@ public class DanglingPointerAnalyzer {
                 kind == StorageLocation.Kind.GLOBAL_PTR ||
                 kind == StorageLocation.Kind.FIELD ||
                 kind == StorageLocation.Kind.GLOBAL_ARRAY;
+    }
+
+    private static StorageLocation promoteChildFieldStorage(StorageLocation storage,
+                                                            PointerSliceAnalyzer.ParentSlotRef parentSlotRef) {
+        if (storage == null || parentSlotRef == null || !parentSlotRef.isViaFieldDeref()) {
+            return storage;
+        }
+        StorageLocation parent = parentSlotRef.getSlot();
+        if (parent == null || parent.getKind() == StorageLocation.Kind.UNKNOWN || parent.getBase() == null) {
+            return storage;
+        }
+        if ((parent.getKind() != StorageLocation.Kind.GLOBAL_PTR && parent.getKind() != StorageLocation.Kind.GLOBAL_ARRAY) ||
+                storage.getBase() == null ||
+                !parent.getBase().equals(storage.getBase())) {
+            return storage;
+        }
+        if (storage.getKind() == StorageLocation.Kind.FIELD) {
+            return storage;
+        }
+        long parentDisp = parent.getKind() == StorageLocation.Kind.GLOBAL_ARRAY ? parent.getDisplacement() : parent.getOffset();
+        long childDisp;
+        if (storage.getKind() == StorageLocation.Kind.GLOBAL_ARRAY) {
+            childDisp = storage.getDisplacement();
+        } else if (storage.getKind() == StorageLocation.Kind.GLOBAL) {
+            childDisp = storage.getOffset();
+        } else {
+            return storage;
+        }
+        if (childDisp <= parentDisp) {
+            return storage;
+        }
+        long fieldOff = childDisp - parentDisp;
+        return new StorageLocation(
+                StorageLocation.Kind.FIELD,
+                parent.getBase(),
+                fieldOff,
+                parent.getIndexRegister(),
+                parent.getScale(),
+                parentDisp);
     }
 
     public static boolean shouldSuppressByParentSlotKill(StorageLocation storage,

@@ -174,7 +174,7 @@ public final class HeapRegistryLayoutAnalyzer {
 
                 // ptrOffset seed from alloc hit's ptrWriteOffset.
                 if (pa.offsetWithinEntry == ah.ptrWriteOffset) {
-                    ra.observePtrOffset(pa.toOffsetDescriptor(reg));
+                    ra.observePtrOffset(normalizePtrOffset(reg, pa.toOffsetDescriptor(reg)));
                 }
 
                 // sizeOffset: store of allocSizeExpr
@@ -182,7 +182,7 @@ public final class HeapRegistryLayoutAnalyzer {
                     sizeClassified++;
                     SizeStoreKind k = classifySizeStore(val, ah.allocSizeExpr);
                     if (k != null && k != SizeStoreKind.NONE) {
-                        ra.observeSizeOffset(pa.toOffsetDescriptor(reg), k);
+                        ra.observeSizeOffset(normalizeSizeOffset(reg, pa.toOffsetDescriptor(reg)), k);
                     }
                 }
 
@@ -190,7 +190,7 @@ public final class HeapRegistryLayoutAnalyzer {
                 if (val != null && val.isConstant() && (val.getOffset() == 0 || val.getOffset() == 1)) {
                     // Avoid treating ptr store as used.
                     if (pa.offsetWithinEntry != ah.ptrWriteOffset) {
-                        ra.observeUsedOffset(pa.toOffsetDescriptor(reg));
+                        ra.observeUsedOffset(normalizeSizeOffset(reg, pa.toOffsetDescriptor(reg)));
                     }
                 }
             }
@@ -230,14 +230,12 @@ public final class HeapRegistryLayoutAnalyzer {
         }
 
         if (u != null && (sameHigh(u, uAlloc) || u.equals(uAlloc) || VarnodeFlowUtil.flowsFrom(u, uAlloc, 3) || VarnodeFlowUtil.flowsFrom(uAlloc, u, 3))) {
-            // If the stored value itself has a non-transparent defining op (e.g., add const),
-            // treat as derived below rather than exact.
-            PcodeOp def = u.getDef();
-            if (def == null) {
+            if (!isSimpleDerivedFromAllocSize(u, uAlloc)) {
                 if (DebugGate.enabled(DBG_LAYOUTS)) {
+                    String defStr = u.getDef() == null ? "<null>" : Integer.toString(u.getDef().getOpcode());
                     DebugGate.logf(DBG_LAYOUTS,
-                            "size-store kind=EXACT stored=%s u=%s uDef=<null> alloc=%s uAlloc=%s",
-                            storedVal, u, allocSizeExpr, uAlloc);
+                            "size-store kind=EXACT stored=%s u=%s uDef=%s alloc=%s uAlloc=%s",
+                            storedVal, u, defStr, allocSizeExpr, uAlloc);
                 }
                 return SizeStoreKind.EXACT;
             }
@@ -274,6 +272,34 @@ public final class HeapRegistryLayoutAnalyzer {
         }
 
         return SizeStoreKind.NONE;
+    }
+
+    private static boolean isSimpleDerivedFromAllocSize(Varnode candidate, Varnode allocSizeExpr) {
+        if (candidate == null || allocSizeExpr == null) {
+            return false;
+        }
+        PcodeOp def = candidate.getDef();
+        if (def == null || def.getNumInputs() < 2) {
+            return false;
+        }
+        int opc = def.getOpcode();
+        if (opc != PcodeOp.INT_ADD && opc != PcodeOp.PTRSUB && opc != PcodeOp.INT_SUB && opc != PcodeOp.INT_AND) {
+            return false;
+        }
+        Varnode a = def.getInput(0);
+        Varnode b = def.getInput(1);
+        if (a == null || b == null || !(a.isConstant() ^ b.isConstant())) {
+            return false;
+        }
+        Varnode nonConst = a.isConstant() ? b : a;
+        Varnode un = VarnodeFlowUtil.unwrapTransparent(nonConst, 3);
+        if (un == null) {
+            un = nonConst;
+        }
+        return sameHigh(un, allocSizeExpr) ||
+                un.equals(allocSizeExpr) ||
+                VarnodeFlowUtil.flowsFrom(un, allocSizeExpr, 3) ||
+                VarnodeFlowUtil.flowsFrom(allocSizeExpr, un, 3);
     }
 
     private static boolean sameHigh(Varnode a, Varnode b) {
@@ -397,11 +423,12 @@ public final class HeapRegistryLayoutAnalyzer {
                 // If the edit call's length expression flows from a registry LOAD, treat this offset as
                 // a size-field candidate and record a strong len-use association.
                 if (VarnodeFlowUtil.flowsFrom(VarnodeFlowUtil.unwrapTransparent(eh.lenExpr, TRACE_DEPTH), out, TRACE_DEPTH)) {
-                    ra.observeLenUseOffset(od);
-                    ra.observeSizeCandidateOffset(od);
+                    LayoutGuess.OffsetDescriptor sizeOd = normalizeSizeOffset(eh.registry, od);
+                    ra.observeLenUseOffset(sizeOd);
+                    ra.observeSizeCandidateOffset(sizeOd);
 
                     if (DebugGate.enabled(DBG_LAYOUTS)) {
-                        DebugGate.logf(DBG_LAYOUTS, "len-use fn=%s reg=%s off=%d chain=%s", hf.getFunction().getName(), eh.registry, od.absoluteOffset, od.offsetChain);
+                        DebugGate.logf(DBG_LAYOUTS, "len-use fn=%s reg=%s off=%d chain=%s", hf.getFunction().getName(), eh.registry, sizeOd.absoluteOffset, sizeOd.offsetChain);
                     }
                 }
 
@@ -410,10 +437,11 @@ public final class HeapRegistryLayoutAnalyzer {
                 if (eh.dstExpr != null) {
                     Varnode uDst = VarnodeFlowUtil.unwrapTransparent(eh.dstExpr, TRACE_DEPTH);
                     if (uDst != null && (VarnodeFlowUtil.flowsFrom(uDst, out, TRACE_DEPTH) || VarnodeFlowUtil.flowsFrom(out, uDst, TRACE_DEPTH))) {
-                        ra.observePtrOffset(od);
+                        LayoutGuess.OffsetDescriptor ptrOd = normalizePtrOffset(eh.registry, od);
+                        ra.observePtrOffset(ptrOd);
 
                         if (DebugGate.enabled(DBG_LAYOUTS)) {
-                            DebugGate.logf(DBG_LAYOUTS, "ptr-use(edit) fn=%s reg=%s off=%d chain=%s", hf.getFunction().getName(), eh.registry, od.absoluteOffset, od.offsetChain);
+                            DebugGate.logf(DBG_LAYOUTS, "ptr-use(edit) fn=%s reg=%s off=%d chain=%s", hf.getFunction().getName(), eh.registry, ptrOd.absoluteOffset, ptrOd.offsetChain);
                         }
                     }
                 }
@@ -439,21 +467,23 @@ public final class HeapRegistryLayoutAnalyzer {
                 LayoutGuess.OffsetDescriptor od = pa.toOffsetDescriptor(sh.registry);
 
                 if (VarnodeFlowUtil.flowsFrom(VarnodeFlowUtil.unwrapTransparent(sh.lenExpr, TRACE_DEPTH), out, TRACE_DEPTH)) {
-                    ra.observeLenUseOffset(od);
-                    ra.observeSizeCandidateOffset(od);
+                    LayoutGuess.OffsetDescriptor sizeOd = normalizeSizeOffset(sh.registry, od);
+                    ra.observeLenUseOffset(sizeOd);
+                    ra.observeSizeCandidateOffset(sizeOd);
 
                     if (DebugGate.enabled(DBG_LAYOUTS)) {
-                        DebugGate.logf(DBG_LAYOUTS, "len-use fn=%s reg=%s off=%d chain=%s", hf.getFunction().getName(), sh.registry, od.absoluteOffset, od.offsetChain);
+                        DebugGate.logf(DBG_LAYOUTS, "len-use fn=%s reg=%s off=%d chain=%s", hf.getFunction().getName(), sh.registry, sizeOd.absoluteOffset, sizeOd.offsetChain);
                     }
                 }
 
                 if (sh.srcExpr != null) {
                     Varnode uSrc = VarnodeFlowUtil.unwrapTransparent(sh.srcExpr, TRACE_DEPTH);
                     if (uSrc != null && (VarnodeFlowUtil.flowsFrom(uSrc, out, TRACE_DEPTH) || VarnodeFlowUtil.flowsFrom(out, uSrc, TRACE_DEPTH))) {
-                        ra.observePtrOffset(od);
+                        LayoutGuess.OffsetDescriptor ptrOd = normalizePtrOffset(sh.registry, od);
+                        ra.observePtrOffset(ptrOd);
 
                         if (DebugGate.enabled(DBG_LAYOUTS)) {
-                            DebugGate.logf(DBG_LAYOUTS, "ptr-use(show) fn=%s reg=%s off=%d chain=%s", hf.getFunction().getName(), sh.registry, od.absoluteOffset, od.offsetChain);
+                            DebugGate.logf(DBG_LAYOUTS, "ptr-use(show) fn=%s reg=%s off=%d chain=%s", hf.getFunction().getName(), sh.registry, ptrOd.absoluteOffset, ptrOd.offsetChain);
                         }
                     }
                 }
@@ -469,6 +499,52 @@ public final class HeapRegistryLayoutAnalyzer {
         Varnode ua = VarnodeFlowUtil.unwrapTransparent(a, IDX_DEPTH);
         Varnode ub = VarnodeFlowUtil.unwrapTransparent(b, IDX_DEPTH);
         return VarnodeFlowUtil.flowsFrom(ua, ub, IDX_DEPTH) || VarnodeFlowUtil.flowsFrom(ub, ua, IDX_DEPTH);
+    }
+
+    private static LayoutGuess.OffsetDescriptor normalizePtrOffset(HeapRegistry reg, LayoutGuess.OffsetDescriptor od) {
+        if (reg == null || od == null || reg.entryKind != HeapRegistry.EntryKind.DESCRIPTOR_STRUCT) {
+            return od;
+        }
+        Long ptrHint = metadataLong(reg, HeapRegistry.META_DESCRIPTOR_PTR_OFFSET_HINT);
+        Long sizeHint = metadataLong(reg, HeapRegistry.META_DESCRIPTOR_SIZE_OFFSET_HINT);
+        if (ptrHint == null || od.absoluteOffset == ptrHint.longValue()) {
+            return od;
+        }
+        if (od.absoluteOffset == 0 && ptrHint.longValue() != 0 && (sizeHint == null || sizeHint.longValue() == 0)) {
+            return new LayoutGuess.OffsetDescriptor(ptrHint.longValue(), List.of(ptrHint.longValue()));
+        }
+        return od;
+    }
+
+    private static LayoutGuess.OffsetDescriptor normalizeSizeOffset(HeapRegistry reg, LayoutGuess.OffsetDescriptor od) {
+        if (reg == null || od == null || reg.entryKind != HeapRegistry.EntryKind.DESCRIPTOR_STRUCT) {
+            return od;
+        }
+        Long sizeHint = metadataLong(reg, HeapRegistry.META_DESCRIPTOR_SIZE_OFFSET_HINT);
+        if (sizeHint == null || od.absoluteOffset == sizeHint.longValue()) {
+            return od;
+        }
+        if (od.absoluteOffset == 0) {
+            return new LayoutGuess.OffsetDescriptor(sizeHint.longValue(), List.of(sizeHint.longValue()));
+        }
+        return od;
+    }
+
+    private static Long metadataLong(HeapRegistry reg, String key) {
+        if (reg == null || key == null || reg.metadata == null) {
+            return null;
+        }
+        Object raw = reg.metadata.get(key);
+        if (raw instanceof Long l) {
+            return l;
+        }
+        if (raw instanceof Integer i) {
+            return i.longValue();
+        }
+        if (raw instanceof Number n) {
+            return n.longValue();
+        }
+        return null;
     }
 
     private static final class RegistryAcc {
@@ -649,9 +725,12 @@ public final class HeapRegistryLayoutAnalyzer {
             }
 
             boolean baseMatches = false;
+            long baseDelta = 0;
             LocalGlobalBase gb = LocalGlobalBase.resolve(program, la.baseExpr, 12);
-            if (reg.baseKind == HeapRegistry.BaseKind.STATIC_GLOBAL && gb != null && gb.staticBase != null && gb.staticBase.equals(reg.baseAddress)) {
+            Long staticBaseDelta = staticBaseDelta(reg, gb);
+            if (reg.baseKind == HeapRegistry.BaseKind.STATIC_GLOBAL && staticBaseDelta != null) {
                 baseMatches = true;
+                baseDelta = staticBaseDelta;
             }
             if (reg.baseKind == HeapRegistry.BaseKind.DYNAMIC_GLOBAL_PTR && gb != null && gb.dynamicPtrSymbol != null && gb.dynamicPtrSymbol.equals(reg.baseAddress)) {
                 baseMatches = true;
@@ -673,9 +752,23 @@ public final class HeapRegistryLayoutAnalyzer {
                 return null;
             }
 
-            long off = Math.floorMod(la.offset, reg.entryStride);
+            long off = Math.floorMod(la.offset + baseDelta, reg.entryStride);
             List<Long> chain = la.offsetChain.isEmpty() ? List.of(off) : List.copyOf(la.offsetChain);
             return new ParsedAccess(la.idxExpr, off, chain);
+        }
+
+        private static Long staticBaseDelta(HeapRegistry reg, LocalGlobalBase gb) {
+            if (reg == null || gb == null || reg.baseAddress == null || gb.staticBase == null || reg.entryStride <= 0) {
+                return null;
+            }
+            if (!Objects.equals(reg.baseAddress.getAddressSpace(), gb.staticBase.getAddressSpace())) {
+                return null;
+            }
+            long delta = gb.staticBase.getOffset() - reg.baseAddress.getOffset();
+            if (delta < 0 || delta >= reg.entryStride) {
+                return null;
+            }
+            return delta;
         }
 
         private static final class LocalParsedAddress {
@@ -727,6 +820,14 @@ public final class HeapRegistryLayoutAnalyzer {
                     }
 
                     // Base + idx*stride form.
+                    if (stride == 1 && idx != null) {
+                        LocalScaledIndexWithOffset sio = LocalScaledIndexWithOffset.extract(idx);
+                        if (sio != null && sio.stride > 0) {
+                            List<Long> chain = sio.extraOffset != 0 ? List.of(sio.extraOffset) : List.of();
+                            return new LocalParsedAddress(base, sio.idx, sio.stride, sio.extraOffset, chain);
+                        }
+                    }
+
                     return new LocalParsedAddress(base, idx, stride, 0, List.of());
                 }
 
@@ -816,6 +917,58 @@ public final class HeapRegistryLayoutAnalyzer {
                         long stride = 1L << sh.getOffset();
                         return new LocalScaledIndex(a, stride);
                     }
+                }
+                return null;
+            }
+        }
+
+        private static final class LocalScaledIndexWithOffset {
+            final Varnode idx;
+            final long stride;
+            final long extraOffset;
+
+            private LocalScaledIndexWithOffset(Varnode idx, long stride, long extraOffset) {
+                this.idx = idx;
+                this.stride = stride;
+                this.extraOffset = extraOffset;
+            }
+
+            static LocalScaledIndexWithOffset extract(Varnode vn) {
+                return extract(vn, 6);
+            }
+
+            private static LocalScaledIndexWithOffset extract(Varnode vn, int depth) {
+                if (depth <= 0 || vn == null) {
+                    return null;
+                }
+                Varnode cur = VarnodeFlowUtil.unwrapTransparent(vn, 8);
+                if (cur == null) {
+                    return null;
+                }
+                PcodeOp def = cur.getDef();
+                if (def != null && def.getNumInputs() >= 2) {
+                    int opc = def.getOpcode();
+                    if (opc == PcodeOp.INT_ADD || opc == PcodeOp.PTRSUB) {
+                        Varnode a = def.getInput(0);
+                        Varnode b = def.getInput(1);
+                        if (a != null && a.isConstant()) {
+                            LocalScaledIndexWithOffset inner = extract(b, depth - 1);
+                            if (inner != null) {
+                                return new LocalScaledIndexWithOffset(inner.idx, inner.stride, inner.extraOffset + a.getOffset());
+                            }
+                        }
+                        if (b != null && b.isConstant()) {
+                            LocalScaledIndexWithOffset inner = extract(a, depth - 1);
+                            if (inner != null) {
+                                long extra = opc == PcodeOp.PTRSUB ? inner.extraOffset - b.getOffset() : inner.extraOffset + b.getOffset();
+                                return new LocalScaledIndexWithOffset(inner.idx, inner.stride, extra);
+                            }
+                        }
+                    }
+                }
+                LocalScaledIndex si = LocalScaledIndex.extract(cur);
+                if (si != null) {
+                    return new LocalScaledIndexWithOffset(si.idx, si.stride, 0);
                 }
                 return null;
             }

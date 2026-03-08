@@ -36,11 +36,13 @@ public final class HeapRegistrySmokeHarness {
     private static final class AnalyzeResult {
         final ProgramLoader loader;
         final Program program;
+        final AnalysisContext ctx;
         final HeapProblemAnalysisEntrypoint.EntryResult entry;
 
-        private AnalyzeResult(ProgramLoader loader, Program program, HeapProblemAnalysisEntrypoint.EntryResult entry) {
+        private AnalyzeResult(ProgramLoader loader, Program program, AnalysisContext ctx, HeapProblemAnalysisEntrypoint.EntryResult entry) {
             this.loader = loader;
             this.program = program;
+            this.ctx = ctx;
             this.entry = entry;
         }
     }
@@ -55,14 +57,17 @@ public final class HeapRegistrySmokeHarness {
             File dir = new File("testfile/heap_registry_smoke");
             File heapStatic = resolveElfPath("awdp.harness.heap.static", new File(dir, "heap_static"));
             File heapDynamic = resolveElfPath("awdp.harness.heap.dynamic", new File(dir, "heap_dynamic"));
+            File heapStruct = resolveElfPath("awdp.harness.heap.struct", new File(dir, "heap_struct"));
             File heapWrapper = resolveElfPath("awdp.harness.heap.wrapper", new File(dir, "heap_wrapper"));
 
             h.assertExists(heapStatic);
             h.assertExists(heapDynamic);
+            h.assertExists(heapStruct);
             h.assertExists(heapWrapper);
 
             h.caseStaticGlobal(heapStatic);
             h.caseDynamicGlobalPtr(heapDynamic);
+            h.caseDescriptorStruct(heapStruct);
             h.caseMallocWrapper(heapWrapper);
 
             h.printSummary();
@@ -142,7 +147,7 @@ public final class HeapRegistrySmokeHarness {
     }
 
     private void caseMallocWrapper(File elf) {
-        testStart("Case 3: malloc wrapper (w2->w1->malloc) + guard");
+        testStart("Case 4: malloc wrapper (w2->w1->malloc) + guard");
         try {
             AnalyzeResult ar = analyze(elf);
             try {
@@ -179,27 +184,54 @@ public final class HeapRegistrySmokeHarness {
         }
     }
 
+    private void caseDescriptorStruct(File elf) {
+        testStart("Case 3: Static descriptor struct entry (size + ptr)");
+        try {
+            AnalyzeResult ar = analyze(elf);
+            try {
+                HeapProblemAnalysisEntrypoint.EntryResult r = ar.entry;
+                System.out.println(r);
+                System.out.println(r.detection);
+                if (!r.enterHeapMode) {
+                    dumpStoreAddressShapes(ar.program, 25);
+                }
+
+                HeapRegistry reg = findFirstRegistry(r, HeapRegistry.BaseKind.STATIC_GLOBAL);
+                assertNotNull("should detect STATIC_GLOBAL registry", reg);
+                assertEquals("stride should be 16", 16L, reg.entryStride);
+                assertEquals("entryKind should be DESCRIPTOR_STRUCT", HeapRegistry.EntryKind.DESCRIPTOR_STRUCT, reg.entryKind);
+
+                testPass();
+            } finally {
+                ar.loader.close();
+            }
+        } catch (AssertionError e) {
+            testFail(e.getMessage());
+        } catch (Exception e) {
+            testFail("Unexpected exception: " + e.getMessage());
+        }
+    }
+
     private AnalyzeResult analyze(File elf) throws Exception {
         ProgramLoader loader = new ProgramLoader(elf);
         Program program = loader.loadProgram();
         HeapProblemAnalysisEntrypoint entry = new HeapProblemAnalysisEntrypoint(program);
+        AnalysisContext ctx = new AnalysisContext(
+                program,
+                elf,
+                new DisplayFormatter(program, AddressStyle.GHIDRA, false),
+                new AnalysisConfig(AddressStyle.GHIDRA, false, false),
+                new Budgets(),
+                "heap-registry-smoke",
+                TaskMonitor.DUMMY);
 
-        // Debug-only: enable heap facts attachment + dump without changing default behavior.
         HeapProblemAnalysisEntrypoint.EntryResult r;
         if (DebugGate.enabled("heap.facts") || DebugGate.enabled("heap.closure") || DebugGate.enabled("heap.findings")) {
-            AnalysisContext ctx = new AnalysisContext(
-                    program,
-                    elf,
-                    new DisplayFormatter(program, AddressStyle.GHIDRA, false),
-                    new AnalysisConfig(AddressStyle.GHIDRA, false, false),
-                    new Budgets(),
-                    "heap-registry-smoke",
-                    TaskMonitor.DUMMY);
             r = entry.analyze(ctx);
         } else {
-            r = entry.analyze();
+            r = entry.analyze(ctx);
         }
-        return new AnalyzeResult(loader, program, r);
+        return new AnalyzeResult(loader, program, ctx, r);
     }
 
     private void dumpStoreAddressShapes(Program program, int maxStores) {

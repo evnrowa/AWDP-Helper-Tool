@@ -504,10 +504,15 @@ public final class HeapFindingsAnalyzer {
                         if (eh == null) {
                             continue;
                         }
+                        if (rs.roles.contains(FunctionRoleFacts.Role.ALLOC) && isLenCoupledToAllocSize(rs)
+                                && eh.allocLenRelation != FunctionRoleFacts.AllocLenRelation.PLUS_CONST) {
+                            continue;
+                        }
                         HeapSinkKey sinkKey = HeapSinkKey.forEdit(fn, eh);
                         FunctionRoleFacts.AllocLenRelation allocRel = resolveFreshAllocInitRelation(eh, rs);
                         if (allocRel == FunctionRoleFacts.AllocLenRelation.EXACT
-                                || allocRel == FunctionRoleFacts.AllocLenRelation.MINUS_CONST) {
+                                || allocRel == FunctionRoleFacts.AllocLenRelation.MINUS_CONST
+                                || allocRel == FunctionRoleFacts.AllocLenRelation.UNKNOWN) {
                             continue;
                         }
                         if (isLenCoupledToAllocSize(eh, contractResult)
@@ -906,7 +911,7 @@ public final class HeapFindingsAnalyzer {
         if (eh.freshAllocInitLike && eh.allocLenRelation != null && eh.allocLenRelation != FunctionRoleFacts.AllocLenRelation.NONE) {
             return eh.allocLenRelation;
         }
-        if (eh.dstFieldOffset < 0 || rs.allocHits == null || rs.allocHits.isEmpty()) {
+        if (rs.allocHits == null || rs.allocHits.isEmpty()) {
             return FunctionRoleFacts.AllocLenRelation.NONE;
         }
         for (FunctionRoleFacts.AllocHit ah : rs.allocHits) {
@@ -914,9 +919,6 @@ public final class HeapFindingsAnalyzer {
                 continue;
             }
             if (!eh.registry.equals(ah.registry)) {
-                continue;
-            }
-            if (ah.ptrWriteOffset != eh.dstFieldOffset) {
                 continue;
             }
             if (!HeapContractSupport.relates(eh.idxExpr, ah.idxExpr)) {

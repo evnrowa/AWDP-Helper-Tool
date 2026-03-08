@@ -197,18 +197,20 @@ public final class HeapRegistryDetector {
         final String baseName;
         final Address storeSite;
         final long stride;
+        final long offsetWithinEntry;
         final HeapRegistry.EntryKind entryKind;
         final Address initSite;
         final String initNote;
         final LogicalAllocFunctionDetector.AllocFunctionResult allocResult;
 
-        StoreHit(RegistryKey key, String baseName, Address storeSite, long stride,
+        StoreHit(RegistryKey key, String baseName, Address storeSite, long stride, long offsetWithinEntry,
                  HeapRegistry.EntryKind entryKind, Address initSite, String initNote,
                  LogicalAllocFunctionDetector.AllocFunctionResult allocResult) {
             this.key = key;
             this.baseName = baseName;
             this.storeSite = storeSite;
             this.stride = stride;
+            this.offsetWithinEntry = offsetWithinEntry;
             this.entryKind = entryKind;
             this.initSite = initSite;
             this.initNote = initNote;
@@ -221,18 +223,20 @@ public final class HeapRegistryDetector {
         final String baseName;
         final Address storeSite;
         final long stride;
+        final long offsetWithinEntry;
         final HeapRegistry.EntryKind entryKind;
         final Address initSite;
         final String initNote;
         final LogicalAllocFunctionDetector.AllocFunctionResult allocResult;
 
-        LocalStoreHit(LocalRegistryKey key, String baseName, Address storeSite, long stride,
+        LocalStoreHit(LocalRegistryKey key, String baseName, Address storeSite, long stride, long offsetWithinEntry,
                       HeapRegistry.EntryKind entryKind, Address initSite, String initNote,
                       LogicalAllocFunctionDetector.AllocFunctionResult allocResult) {
             this.key = key;
             this.baseName = baseName;
             this.storeSite = storeSite;
             this.stride = stride;
+            this.offsetWithinEntry = offsetWithinEntry;
             this.entryKind = entryKind;
             this.initSite = initSite;
             this.initNote = initNote;
@@ -240,9 +244,52 @@ public final class HeapRegistryDetector {
         }
     }
 
+    private static final class RegistryShapeEvidence {
+        boolean sawOffsetZero;
+        boolean sawNonZeroOffset;
+        boolean sawAllocOriginStore;
+        boolean sawNonAllocOriginStore;
+        Long allocOriginOffset;
+        Long nonAllocOffset;
+
+        void observe(long offsetWithinEntry, LogicalAllocFunctionDetector.AllocFunctionResult allocResult) {
+            if (offsetWithinEntry == 0) {
+                sawOffsetZero = true;
+            } else {
+                sawNonZeroOffset = true;
+            }
+            if (allocResult != null && allocResult.isAllocating()) {
+                sawAllocOriginStore = true;
+                if (allocOriginOffset == null) {
+                    allocOriginOffset = offsetWithinEntry;
+                }
+            } else {
+                sawNonAllocOriginStore = true;
+                if (nonAllocOffset == null) {
+                    nonAllocOffset = offsetWithinEntry;
+                }
+            }
+        }
+
+        HeapRegistry.EntryKind resolve(long stride, HeapRegistry.EntryKind fallback) {
+            if (stride == 8 && !sawNonZeroOffset) {
+                return HeapRegistry.EntryKind.PTR_ARRAY;
+            }
+            if (stride > 8) {
+                if (sawNonZeroOffset || (sawOffsetZero && sawAllocOriginStore && sawNonAllocOriginStore)) {
+                    return HeapRegistry.EntryKind.DESCRIPTOR_STRUCT;
+                }
+                return HeapRegistry.EntryKind.DESCRIPTOR_STRUCT;
+            }
+            return fallback;
+        }
+    }
+
     private ScanResult scanStoresForRegistries() {
         Map<RegistryKey, StoreHit> bestHitByKey = new HashMap<>();
         Map<LocalRegistryKey, LocalStoreHit> bestLocalByKey = new HashMap<>();
+        Map<RegistryKey, RegistryShapeEvidence> shapeByKey = new HashMap<>();
+        Map<LocalRegistryKey, RegistryShapeEvidence> shapeByLocalKey = new HashMap<>();
         List<HeapAllocCandidate> allocCandidates = new ArrayList<>();
 
         final boolean dbg = debugEnabled();
@@ -291,9 +338,11 @@ public final class HeapRegistryDetector {
                         LocalStoreHit localHit = classifyLocalRegistryStore(f, hf, callsites, op, addrVn, valVn);
                         if (localHit != null) {
                             bestLocalByKey.putIfAbsent(localHit.key, localHit);
+                            shapeByLocalKey.computeIfAbsent(localHit.key, unused -> new RegistryShapeEvidence())
+                                    .observe(localHit.offsetWithinEntry, localHit.allocResult);
                             if (localHit.allocResult != null && localHit.allocResult.isAllocating()) {
                                 allocCandidates.add(new HeapAllocCandidate(f.getName(), f.getEntryPoint(), localHit.allocResult,
-                                        buildRegistryFromLocalHit(localHit)));
+                                        buildRegistryFromLocalHit(localHit, shapeByLocalKey.get(localHit.key))));
                             }
                             continue;
                         }
@@ -333,10 +382,12 @@ public final class HeapRegistryDetector {
 
                     // Keep a best-effort representative for each registry.
                     bestHitByKey.putIfAbsent(hit.key, hit);
+                    shapeByKey.computeIfAbsent(hit.key, unused -> new RegistryShapeEvidence())
+                            .observe(hit.offsetWithinEntry, hit.allocResult);
 
                     if (hit.allocResult != null && hit.allocResult.isAllocating()) {
                         allocCandidates.add(new HeapAllocCandidate(f.getName(), f.getEntryPoint(), hit.allocResult,
-                                buildRegistryFromHit(hit)));
+                                buildRegistryFromHit(hit, shapeByKey.get(hit.key))));
                     }
                 }
             }
@@ -365,30 +416,59 @@ public final class HeapRegistryDetector {
 
         List<HeapRegistry> registries = new ArrayList<>();
         for (StoreHit hit : bestHitByKey.values()) {
-            registries.add(buildRegistryFromHit(hit));
+            registries.add(buildRegistryFromHit(hit, shapeByKey.get(hit.key)));
         }
         for (LocalStoreHit hit : bestLocalByKey.values()) {
-            registries.add(buildRegistryFromLocalHit(hit));
+            registries.add(buildRegistryFromLocalHit(hit, shapeByLocalKey.get(hit.key)));
         }
         return new ScanResult(registries, allocCandidates);
     }
 
-    private HeapRegistry buildRegistryFromHit(StoreHit hit) {
+    private HeapRegistry buildRegistryFromHit(StoreHit hit, RegistryShapeEvidence shape) {
         if (hit == null) {
             return null;
         }
+        HeapRegistry.EntryKind entryKind = resolveEntryKind(hit.stride, hit.entryKind, shape);
+        HeapRegistry reg;
         if (hit.key.kind == HeapRegistry.BaseKind.DYNAMIC_GLOBAL_PTR) {
-            return HeapRegistry.dynamicGlobalPtr(hit.baseName, hit.key.base, hit.stride, hit.entryKind, hit.initSite, hit.initNote);
+            reg = HeapRegistry.dynamicGlobalPtr(hit.baseName, hit.key.base, hit.stride, entryKind, hit.initSite, hit.initNote);
+        } else {
+            reg = HeapRegistry.staticGlobalArray(hit.baseName, hit.key.base, hit.stride, entryKind);
         }
-        return HeapRegistry.staticGlobalArray(hit.baseName, hit.key.base, hit.stride, hit.entryKind);
+        return applyDescriptorHints(reg, shape);
     }
 
-    private HeapRegistry buildRegistryFromLocalHit(LocalStoreHit hit) {
+    private HeapRegistry buildRegistryFromLocalHit(LocalStoreHit hit, RegistryShapeEvidence shape) {
         if (hit == null || hit.key == null) {
             return null;
         }
-        return HeapRegistry.dynamicLocalPtr(hit.baseName, hit.key.functionEntry, hit.stride, hit.entryKind,
+        HeapRegistry.EntryKind entryKind = resolveEntryKind(hit.stride, hit.entryKind, shape);
+        HeapRegistry reg = HeapRegistry.dynamicLocalPtr(hit.baseName, hit.key.functionEntry, hit.stride, entryKind,
                 hit.key.paramIndex, hit.key.stackOffset, hit.key.registerOffset, hit.initSite, hit.initNote);
+        return applyDescriptorHints(reg, shape);
+    }
+
+    private HeapRegistry.EntryKind resolveEntryKind(long stride,
+                                                    HeapRegistry.EntryKind fallback,
+                                                    RegistryShapeEvidence shape) {
+        if (shape != null) {
+            return shape.resolve(stride, fallback);
+        }
+        return inferEntryKind(stride);
+    }
+
+    private HeapRegistry applyDescriptorHints(HeapRegistry reg, RegistryShapeEvidence shape) {
+        if (reg == null || shape == null || reg.entryKind != HeapRegistry.EntryKind.DESCRIPTOR_STRUCT) {
+            return reg;
+        }
+        HeapRegistry out = reg;
+        if (shape.allocOriginOffset != null) {
+            out = out.withMetadata(HeapRegistry.META_DESCRIPTOR_PTR_OFFSET_HINT, shape.allocOriginOffset);
+        }
+        if (shape.nonAllocOffset != null) {
+            out = out.withMetadata(HeapRegistry.META_DESCRIPTOR_SIZE_OFFSET_HINT, shape.nonAllocOffset);
+        }
+        return out;
     }
 
     /**
@@ -428,7 +508,7 @@ public final class HeapRegistryDetector {
             AddressExpr.setLastDebugReason(null);
             return new StoreHit(key, baseName,
                     storeOp.getSeqnum() != null ? storeOp.getSeqnum().getTarget() : null,
-                    parts.stride, entryKind, null, null, ar);
+                    parts.stride, parts.offsetWithinEntry, entryKind, null, null, ar);
         }
 
         // Case B: dynamic global pointer: base comes from LOAD of a global scalar pointer
@@ -446,7 +526,7 @@ public final class HeapRegistryDetector {
             AddressExpr.setLastDebugReason(null);
             return new StoreHit(key, baseName,
                     storeOp.getSeqnum() != null ? storeOp.getSeqnum().getTarget() : null,
-                    parts.stride, entryKind, initSite, initNote, ar);
+                    parts.stride, parts.offsetWithinEntry, entryKind, initSite, initNote, ar);
         }
 
         AddressExpr.setLastDebugReason("addr-base-not-global");
@@ -522,7 +602,7 @@ public final class HeapRegistryDetector {
         LocalRegistryKey key = new LocalRegistryKey(fn.getEntryPoint(), paramIndex, stackOffset, registerOffset);
         HeapRegistry.EntryKind entryKind = inferEntryKind(parts.stride);
         String initNote = ar.allocFunctionName != null ? ("local base via " + ar.allocFunctionName) : "local base";
-        return new LocalStoreHit(key, baseName, storeSite, parts.stride, entryKind, ar.allocSite, initNote, ar);
+        return new LocalStoreHit(key, baseName, storeSite, parts.stride, parts.offset, entryKind, ar.allocSite, initNote, ar);
     }
 
     private static Long minOtherHeapCallsite(List<CallsiteFact> callsites) {
@@ -920,11 +1000,10 @@ public final class HeapRegistryDetector {
     }
 
     private HeapRegistry.EntryKind inferEntryKind(long stride) {
-        // heuristic per spec
-        if (stride > 0 && stride <= 16 && stride % 8 == 0) {
+        if (stride == 8) {
             return HeapRegistry.EntryKind.PTR_ARRAY;
         }
-        if (stride >= 16) {
+        if (stride > 8) {
             return HeapRegistry.EntryKind.DESCRIPTOR_STRUCT;
         }
         return HeapRegistry.EntryKind.UNKNOWN;
@@ -941,6 +1020,7 @@ public final class HeapRegistryDetector {
 
         final boolean isIndexed;
         final long stride;
+        final long offsetWithinEntry;
         final Address baseGlobalAddress;
         final String baseSymbolName;
         final Address baseGlobalPointerSymbolAddress;
@@ -949,11 +1029,13 @@ public final class HeapRegistryDetector {
         final String initNote;
 
         private AddressExpr(boolean isIndexed, long stride,
+                            long offsetWithinEntry,
                             Address baseGlobalAddress, String baseSymbolName,
                             Address baseGlobalPointerSymbolAddress, String basePointerSymbolName,
                             Address initSite, String initNote) {
             this.isIndexed = isIndexed;
             this.stride = stride;
+            this.offsetWithinEntry = offsetWithinEntry;
             this.baseGlobalAddress = baseGlobalAddress;
             this.baseSymbolName = baseSymbolName;
             this.baseGlobalPointerSymbolAddress = baseGlobalPointerSymbolAddress;
@@ -1069,7 +1151,8 @@ public final class HeapRegistryDetector {
             }
             String base = r.baseSymbolName != null ? r.baseSymbolName : (r.basePointerSymbolName != null ? r.basePointerSymbolName : "<no-base-name>");
             String kind = r.baseGlobalAddress != null ? "STATIC" : (r.baseGlobalPointerSymbolAddress != null ? "DYN_PTR" : "<no-base>");
-            return "ok[indexed=" + r.isIndexed + ",stride=" + r.stride + ",baseKind=" + kind + ",base=" + base + "]";
+            return "ok[indexed=" + r.isIndexed + ",stride=" + r.stride + ",off=" + r.offsetWithinEntry +
+                    ",baseKind=" + kind + ",base=" + base + "]";
         }
 
         private static AddressExpr parsePtrAdd(Program program, PcodeOp ptrAdd) {
@@ -1085,10 +1168,12 @@ public final class HeapRegistryDetector {
             //   PTRADD(base, (idx * 8), 1)
             // In that case we want stride=8, not 1.
             long effectiveStride = elemSize;
+            long extraOffset = 0;
             if (elemSize == 1 && index != null) {
-                ScaledIndex scaled = extractScaledIndex(index);
+                ScaledIndexWithOffset scaled = extractScaledIndexWithOffset(index);
                 if (scaled != null && scaled.stride > 0) {
                     effectiveStride = scaled.stride;
+                    extraOffset = scaled.extraOffset;
                 }
             }
 
@@ -1097,11 +1182,10 @@ public final class HeapRegistryDetector {
                 return null;
             }
             if (gb.staticGlobalBase != null) {
-                return new AddressExpr(true, effectiveStride, gb.staticGlobalBase, gb.staticBaseName,
-                        null, null, null, null);
+                return buildFromGlobalBase(program, gb, effectiveStride, extraOffset);
             }
             if (gb.dynamicGlobalPtrSymbol != null) {
-                return new AddressExpr(true, effectiveStride,
+                return new AddressExpr(true, effectiveStride, extraOffset,
                         null, null,
                         gb.dynamicGlobalPtrSymbol, gb.dynamicBaseName,
                         gb.dynamicInitSite, gb.dynamicInitNote);
@@ -1119,9 +1203,34 @@ public final class HeapRegistryDetector {
             }
         }
 
+        private static final class ScaledIndexWithOffset {
+            final Varnode index;
+            final long stride;
+            final long extraOffset;
+
+            private ScaledIndexWithOffset(Varnode index, long stride, long extraOffset) {
+                this.index = index;
+                this.stride = stride;
+                this.extraOffset = extraOffset;
+            }
+        }
+
         private static AddressExpr parseIntAddIndexed(Program program, PcodeOp intAdd) {
             Varnode a = unwrapTransparent(intAdd.getInput(0), 10);
             Varnode b = unwrapTransparent(intAdd.getInput(1), 10);
+
+            if (a != null && a.isConstant()) {
+                AddressExpr nested = parse(program, b);
+                if (nested != null) {
+                    return nested.withAddedOffset(a.getOffset());
+                }
+            }
+            if (b != null && b.isConstant()) {
+                AddressExpr nested = parse(program, a);
+                if (nested != null) {
+                    return nested.withAddedOffset(b.getOffset());
+                }
+            }
 
             ScaledIndex scaledA = extractScaledIndex(a);
             ScaledIndex scaledB = extractScaledIndex(b);
@@ -1130,7 +1239,7 @@ public final class HeapRegistryDetector {
             if (scaledA != null) {
                 GlobalBase gb = resolveGlobalBase(program, b);
                 if (gb != null) {
-                    return buildFromGlobalBase(gb, scaledA.stride);
+                    return buildFromGlobalBase(program, gb, scaledA.stride);
                 }
             }
 
@@ -1138,28 +1247,91 @@ public final class HeapRegistryDetector {
             if (scaledB != null) {
                 GlobalBase gb = resolveGlobalBase(program, a);
                 if (gb != null) {
-                    return buildFromGlobalBase(gb, scaledB.stride);
+                    return buildFromGlobalBase(program, gb, scaledB.stride);
                 }
             }
 
             return null;
         }
 
-        private static AddressExpr buildFromGlobalBase(GlobalBase gb, long stride) {
+        private static AddressExpr buildFromGlobalBase(Program program, GlobalBase gb, long stride) {
+            return buildFromGlobalBase(program, gb, stride, 0);
+        }
+
+        private static AddressExpr buildFromGlobalBase(Program program, GlobalBase gb, long stride, long offsetWithinEntry) {
             if (stride <= 0) {
                 return null;
             }
             if (gb.staticGlobalBase != null) {
-                return new AddressExpr(true, stride, gb.staticGlobalBase, gb.staticBaseName,
+                StaticBaseAnchor anchor = canonicalizeStaticBase(program, gb.staticGlobalBase, gb.staticBaseName, stride);
+                Address base = anchor != null ? anchor.base : gb.staticGlobalBase;
+                String name = anchor != null ? anchor.name : gb.staticBaseName;
+                long off = offsetWithinEntry + (anchor != null ? anchor.extraOffset : 0);
+                return new AddressExpr(true, stride, off, base, name,
                         null, null, null, null);
             }
             if (gb.dynamicGlobalPtrSymbol != null) {
-                return new AddressExpr(true, stride,
+                return new AddressExpr(true, stride, offsetWithinEntry,
                         null, null,
                         gb.dynamicGlobalPtrSymbol, gb.dynamicBaseName,
                         gb.dynamicInitSite, gb.dynamicInitNote);
             }
             return null;
+        }
+
+        private AddressExpr withAddedOffset(long extraOffset) {
+            return new AddressExpr(isIndexed, stride, offsetWithinEntry + extraOffset,
+                    baseGlobalAddress, baseSymbolName,
+                    baseGlobalPointerSymbolAddress, basePointerSymbolName,
+                    initSite, initNote);
+        }
+
+        private static StaticBaseAnchor canonicalizeStaticBase(Program program, Address base, String name, long stride) {
+            if (program == null || base == null || stride <= 1) {
+                return name != null ? new StaticBaseAnchor(base, name, 0) : null;
+            }
+            if (name != null && !name.isBlank() && !isAutoGeneratedSymbolName(name)) {
+                return new StaticBaseAnchor(base, name, 0);
+            }
+            try {
+                SymbolTable st = program.getSymbolTable();
+                if (st == null) {
+                    return name != null && !name.isBlank() ? new StaticBaseAnchor(base, name, 0) : null;
+                }
+                for (long delta = 1; delta < stride; delta++) {
+                    Address prev = base.subtract(delta);
+                    Symbol s = st.getPrimarySymbol(prev);
+                    if (s != null && s.getName() != null && !s.getName().isBlank()) {
+                        return new StaticBaseAnchor(prev, s.getName(), delta);
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+            return name != null && !name.isBlank() ? new StaticBaseAnchor(base, name, 0) : null;
+        }
+
+        private static boolean isAutoGeneratedSymbolName(String name) {
+            if (name == null || name.isBlank()) {
+                return true;
+            }
+            return name.startsWith("DAT_")
+                    || name.startsWith("PTR_")
+                    || name.startsWith("LAB_")
+                    || name.startsWith("UNK_")
+                    || name.startsWith("SUB_")
+                    || name.startsWith("code_");
+        }
+
+        private static final class StaticBaseAnchor {
+            final Address base;
+            final String name;
+            final long extraOffset;
+
+            private StaticBaseAnchor(Address base, String name, long extraOffset) {
+                this.base = base;
+                this.name = name;
+                this.extraOffset = extraOffset;
+            }
         }
 
         private static ScaledIndex extractScaledIndex(Varnode vn) {
@@ -1221,6 +1393,46 @@ public final class HeapRegistryDetector {
                 }
             }
 
+            return null;
+        }
+
+        private static ScaledIndexWithOffset extractScaledIndexWithOffset(Varnode vn) {
+            return extractScaledIndexWithOffset(vn, 6);
+        }
+
+        private static ScaledIndexWithOffset extractScaledIndexWithOffset(Varnode vn, int depth) {
+            if (depth <= 0 || vn == null) {
+                return null;
+            }
+            Varnode cur = unwrapTransparent(vn, 10);
+            if (cur == null) {
+                return null;
+            }
+            PcodeOp def = cur.getDef();
+            if (def != null && def.getNumInputs() >= 2) {
+                int op = def.getOpcode();
+                if (op == PcodeOp.INT_ADD || op == PcodeOp.PTRSUB) {
+                    Varnode a = def.getInput(0);
+                    Varnode b = def.getInput(1);
+                    if (a != null && a.isConstant()) {
+                        ScaledIndexWithOffset inner = extractScaledIndexWithOffset(b, depth - 1);
+                        if (inner != null) {
+                            return new ScaledIndexWithOffset(inner.index, inner.stride, inner.extraOffset + a.getOffset());
+                        }
+                    }
+                    if (b != null && b.isConstant()) {
+                        ScaledIndexWithOffset inner = extractScaledIndexWithOffset(a, depth - 1);
+                        if (inner != null) {
+                            long extra = op == PcodeOp.PTRSUB ? inner.extraOffset - b.getOffset() : inner.extraOffset + b.getOffset();
+                            return new ScaledIndexWithOffset(inner.index, inner.stride, extra);
+                        }
+                    }
+                }
+            }
+            ScaledIndex si = extractScaledIndex(cur);
+            if (si != null) {
+                return new ScaledIndexWithOffset(si.index, si.stride, 0);
+            }
             return null;
         }
 

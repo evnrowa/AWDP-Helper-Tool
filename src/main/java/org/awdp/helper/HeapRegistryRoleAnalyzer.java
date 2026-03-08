@@ -356,8 +356,9 @@ public final class HeapRegistryRoleAnalyzer {
 				InputTaintResult sizeInput = idxInput != null ? idxInput.trace(sizeExpr, 2) : null;
 				boolean sizeUser = sizeInput != null && sizeInput.userControlled;
 				String sizeSource = sizeInput != null ? sizeInput.source : null;
+				long ptrWriteOffset = normalizeDescriptorPtrOffset(acc.registry, acc.offsetWithinEntry);
 				out.add(new FunctionRoleFacts.AllocHit(acc.registry, acc.idxExpr, idxOrigin, idxTransform, cs.controlFlow, eq,
-						acc.offsetWithinEntry, sizeExpr, sizeUser, sizeSource, cs.callsite));
+						ptrWriteOffset, sizeExpr, sizeUser, sizeSource, cs.callsite));
 			}
 			if (dbg && storesWithFlow == 0) {
 				DebugGate.logf("heap.facts", "alloc-miss fn=%s call@%s api=%s: no STORE value flows from ret", fn.getName(), cs.callsite, cs.rawSymbol);
@@ -1904,8 +1905,9 @@ public final class HeapRegistryRoleAnalyzer {
 				if (a.stride != r.entryStride) {
 					continue;
 				}
-				if (r.baseKind == HeapRegistry.BaseKind.STATIC_GLOBAL && gb != null && gb.staticBase != null && gb.staticBase.equals(r.baseAddress)) {
-					return new RegistryAccess(r, a.idxExpr, Math.floorMod(a.offset, r.entryStride));
+				Long staticBaseDelta = staticBaseDelta(r, gb);
+				if (r.baseKind == HeapRegistry.BaseKind.STATIC_GLOBAL && staticBaseDelta != null) {
+					return new RegistryAccess(r, a.idxExpr, Math.floorMod(a.offset + staticBaseDelta, r.entryStride));
 				}
 				if (r.baseKind == HeapRegistry.BaseKind.DYNAMIC_GLOBAL_PTR && gb != null && gb.dynamicPtrSymbol != null && gb.dynamicPtrSymbol.equals(r.baseAddress)) {
 					return new RegistryAccess(r, a.idxExpr, Math.floorMod(a.offset, r.entryStride));
@@ -1918,6 +1920,20 @@ public final class HeapRegistryRoleAnalyzer {
 				}
 			}
 			return null;
+		}
+
+		private static Long staticBaseDelta(HeapRegistry reg, GlobalBase gb) {
+			if (reg == null || gb == null || reg.baseAddress == null || gb.staticBase == null || reg.entryStride <= 0) {
+				return null;
+			}
+			if (!Objects.equals(reg.baseAddress.getAddressSpace(), gb.staticBase.getAddressSpace())) {
+				return null;
+			}
+			long delta = gb.staticBase.getOffset() - reg.baseAddress.getOffset();
+			if (delta < 0 || delta >= reg.entryStride) {
+				return null;
+			}
+			return delta;
 		}
 	}
 
@@ -2126,13 +2142,24 @@ public final class HeapRegistryRoleAnalyzer {
 					return null;
 				}
 
+				// Common decompiler pattern for struct field access:
+				//   PTRADD(base, constIndex, elemSize)
+				// Treat this as a constant byte offset layered on top of an inner parsed access.
+				if (idx != null && idx.isConstant()) {
+					long delta = idx.getOffset() * stride;
+					ParsedAddress inner = parse(program, base, maxSteps - 1);
+					if (inner != null) {
+						return new ParsedAddress(inner.baseExpr, inner.idxExpr, inner.stride, inner.offset + delta);
+					}
+				}
+
 				// Some binaries pre-scale the index and use PTRADD with elemSize=1:
 				//   PTRADD(base, (idx * 8), 1)
 				// Normalize to (base, idx, stride=8) so registry matching works.
 				if (stride == 1 && idx != null) {
-					ScaledIndex si = ScaledIndex.extract(idx);
-					if (si != null && si.stride > 0) {
-						return new ParsedAddress(base, si.idx, si.stride, 0);
+					ScaledIndexWithOffset sio = ScaledIndexWithOffset.extract(idx);
+					if (sio != null && sio.stride > 0) {
+						return new ParsedAddress(base, sio.idx, sio.stride, sio.extraOffset);
 					}
 				}
 
@@ -2221,6 +2248,58 @@ public final class HeapRegistryRoleAnalyzer {
 					long stride = 1L << sh.getOffset();
 					return new ScaledIndex(a, stride);
 				}
+			}
+			return null;
+		}
+	}
+
+	private static final class ScaledIndexWithOffset {
+		final Varnode idx;
+		final long stride;
+		final long extraOffset;
+
+		private ScaledIndexWithOffset(Varnode idx, long stride, long extraOffset) {
+			this.idx = idx;
+			this.stride = stride;
+			this.extraOffset = extraOffset;
+		}
+
+		static ScaledIndexWithOffset extract(Varnode vn) {
+			return extract(vn, 6);
+		}
+
+		private static ScaledIndexWithOffset extract(Varnode vn, int depth) {
+			if (depth <= 0 || vn == null) {
+				return null;
+			}
+			Varnode cur = VarnodeFlowUtil.unwrapTransparent(vn, 8);
+			if (cur == null) {
+				return null;
+			}
+			PcodeOp def = cur.getDef();
+			if (def != null && def.getNumInputs() >= 2) {
+				int opc = def.getOpcode();
+				if (opc == PcodeOp.INT_ADD || opc == PcodeOp.PTRSUB) {
+					Varnode a = def.getInput(0);
+					Varnode b = def.getInput(1);
+					if (a != null && a.isConstant()) {
+						ScaledIndexWithOffset inner = extract(b, depth - 1);
+						if (inner != null) {
+							return new ScaledIndexWithOffset(inner.idx, inner.stride, inner.extraOffset + a.getOffset());
+						}
+					}
+					if (b != null && b.isConstant()) {
+						ScaledIndexWithOffset inner = extract(a, depth - 1);
+						if (inner != null) {
+							long extra = opc == PcodeOp.PTRSUB ? inner.extraOffset - b.getOffset() : inner.extraOffset + b.getOffset();
+							return new ScaledIndexWithOffset(inner.idx, inner.stride, extra);
+						}
+					}
+				}
+			}
+			ScaledIndex si = ScaledIndex.extract(cur);
+			if (si != null) {
+				return new ScaledIndexWithOffset(si.idx, si.stride, 0);
 			}
 			return null;
 		}
@@ -2319,5 +2398,37 @@ public final class HeapRegistryRoleAnalyzer {
 
 	private static boolean isConstZero(Varnode vn) {
 		return vn != null && vn.isConstant() && vn.getOffset() == 0;
+	}
+
+	private static long normalizeDescriptorPtrOffset(HeapRegistry reg, long parsedOffset) {
+		if (reg == null || reg.entryKind != HeapRegistry.EntryKind.DESCRIPTOR_STRUCT) {
+			return parsedOffset;
+		}
+		Long ptrHint = metadataLong(reg, HeapRegistry.META_DESCRIPTOR_PTR_OFFSET_HINT);
+		Long sizeHint = metadataLong(reg, HeapRegistry.META_DESCRIPTOR_SIZE_OFFSET_HINT);
+		if (ptrHint == null || parsedOffset == ptrHint.longValue()) {
+			return parsedOffset;
+		}
+		if (parsedOffset == 0 && ptrHint.longValue() != 0 && (sizeHint == null || sizeHint.longValue() == 0)) {
+			return ptrHint.longValue();
+		}
+		return parsedOffset;
+	}
+
+	private static Long metadataLong(HeapRegistry reg, String key) {
+		if (reg == null || key == null || reg.metadata == null) {
+			return null;
+		}
+		Object raw = reg.metadata.get(key);
+		if (raw instanceof Long l) {
+			return l;
+		}
+		if (raw instanceof Integer i) {
+			return i.longValue();
+		}
+		if (raw instanceof Number n) {
+			return n.longValue();
+		}
+		return null;
 	}
 }

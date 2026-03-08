@@ -57,7 +57,7 @@ bin\awdp-helper-tool.bat [args...]
 产物：
 
 - 分发目录：`build/dist/AWDP-Helper-Tool/`
-- 分发压缩包：`build/distributions/AWDP-Helper-Tool-1.0.0.zip`
+- 分发压缩包：`build/distributions/AWDP-Helper-Tool-0.2.1.zip`
 
 如需固定 Ghidra 版本（避免未来 latest 变化）：构建时指定：
 
