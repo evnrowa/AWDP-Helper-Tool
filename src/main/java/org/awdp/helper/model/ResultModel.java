@@ -66,6 +66,22 @@ public class ResultModel {
         public transient Address callAddressRaw;
     }
 
+    public static class HeapFinding {
+        public String type;
+        public String severity;
+        public String function;
+        public String callAddress;
+        public String summary;
+        public String explanation;
+        public String confidence;
+        public String registryName;
+        public String registryBase;
+        public String registryBaseKind;
+        public String registryEntryKind;
+        public Long registryEntryStride;
+        public String registryInitSite;
+    }
+
     public static class Finding {
         public String type;
         public String function;
@@ -306,6 +322,7 @@ public class ResultModel {
     private final List<ReadCheck> readChecks = new ArrayList<>();
     private final List<MemcpyCheck> memcpyChecks = new ArrayList<>();
     private final List<RiskWarning> riskWarnings = new ArrayList<>();
+    private final List<HeapFinding> heapFindings = new ArrayList<>();
 
     public void addFinding(Finding f) {
         findings.add(f);
@@ -343,5 +360,15 @@ public class ResultModel {
 
     public List<RiskWarning> getRiskWarnings() {
         return riskWarnings;
+    }
+
+    public void addHeapFinding(HeapFinding finding) {
+        if (finding != null) {
+            heapFindings.add(finding);
+        }
+    }
+
+    public List<HeapFinding> getHeapFindings() {
+        return heapFindings;
     }
 }

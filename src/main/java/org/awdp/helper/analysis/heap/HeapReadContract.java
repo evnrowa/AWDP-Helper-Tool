@@ -1,6 +1,7 @@
 package org.awdp.helper.analysis.heap;
 
 import org.awdp.helper.HeapRegistry;
+import org.awdp.helper.evidence.EvidenceQuality;
 
 import ghidra.program.model.address.Address;
 import ghidra.program.model.listing.Function;
@@ -22,6 +23,9 @@ public final class HeapReadContract {
 
     public final Long readMin;
     public final Long readMax;
+    public final Long effectiveReadMin;
+    public final Long effectiveReadMax;
+    public final EvidenceQuality.Confidence terminatorConfidence;
 
     public final boolean lenUserControlled;
     public final boolean lenIsConst;
@@ -34,6 +38,9 @@ public final class HeapReadContract {
                             Varnode lenExpr,
                             Long readMin,
                             Long readMax,
+                            Long effectiveReadMin,
+                            Long effectiveReadMax,
+                            EvidenceQuality.Confidence terminatorConfidence,
                             boolean lenUserControlled,
                             boolean lenIsConst,
                             boolean reliable,
@@ -47,6 +54,11 @@ public final class HeapReadContract {
         this.lenExpr = lenExpr;
         this.readMin = readMin;
         this.readMax = readMax;
+        this.effectiveReadMin = effectiveReadMin;
+        this.effectiveReadMax = effectiveReadMax;
+        this.terminatorConfidence = terminatorConfidence != null
+                ? terminatorConfidence
+                : EvidenceQuality.Confidence.UNRESOLVED;
         this.lenUserControlled = lenUserControlled;
         this.lenIsConst = lenIsConst;
         this.reliable = reliable;

@@ -1,7 +1,6 @@
 package org.awdp.helper;
 import org.awdp.helper.analysis.heap.PointeeLayoutGuess;
 import org.awdp.helper.analysis.heap.GrowableInputFact;
-import org.awdp.helper.evidence.*;
 import org.awdp.helper.model.Finding;
 import org.awdp.helper.runtime.debug.DebugGate;
 
@@ -52,7 +51,7 @@ public final class AnalysisContext {
     @SuppressWarnings("unused")
     private List<SemanticClosureResult> heapClosureResults;
 
-    // Heap findings (analysis-only, not serialized)
+    // Heap findings (analysis-only source data; may be projected to dedicated report fields)
     @SuppressWarnings("unused")
     private List<Finding> heapFindings;
 
@@ -156,8 +155,8 @@ public final class AnalysisContext {
 
     /**
      * NOTE:
-     * Heap findings are analysis-only.
-     * They must NOT affect legacy detectors, reports, or outputs.
+     * Heap findings are analysis-only source data.
+     * They must NOT affect legacy detectors, legacy findings, or patch planning.
      */
     public void attachHeapFindings(List<Finding> findings) {
         this.heapFindings = immutableList(findings);

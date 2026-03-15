@@ -52,6 +52,14 @@ public class JsonReportWriter {
             }
             appendRiskWarning(sb, warnings.get(i));
         }
+        sb.append("],\"heap_findings\":[");
+        List<ResultModel.HeapFinding> heapFindings = model.getHeapFindings();
+        for (int i = 0; i < heapFindings.size(); i++) {
+            if (i > 0) {
+                sb.append(",");
+            }
+            appendHeapFinding(sb, heapFindings.get(i));
+        }
         sb.append("]}");
         // Trailing newline keeps Gradle/console logs from colliding with JSON
         sb.append("\n");
@@ -129,6 +137,31 @@ public class JsonReportWriter {
         sb.append(",");
         sb.append("\"evidence_ref\":");
         appendMap(sb, w.evidenceRef);
+        sb.append("}");
+    }
+
+    private void appendHeapFinding(StringBuilder sb, ResultModel.HeapFinding finding) {
+        sb.append("{");
+        field(sb, "type", finding.type != null ? finding.type : "UNKNOWN").append(",");
+        field(sb, "severity", finding.severity != null ? finding.severity : "UNKNOWN").append(",");
+        field(sb, "function", finding.function != null ? finding.function : "unknown").append(",");
+        field(sb, "call_address", finding.callAddress != null ? finding.callAddress : "unknown").append(",");
+        field(sb, "summary", finding.summary != null ? finding.summary : "").append(",");
+        field(sb, "explanation", finding.explanation != null ? finding.explanation : "").append(",");
+        field(sb, "confidence", finding.confidence != null ? finding.confidence : "UNRESOLVED").append(",");
+        sb.append("\"registry\":{");
+        field(sb, "name", finding.registryName != null ? finding.registryName : "unknown").append(",");
+        field(sb, "base", finding.registryBase != null ? finding.registryBase : "unknown").append(",");
+        field(sb, "base_kind", finding.registryBaseKind != null ? finding.registryBaseKind : "UNKNOWN").append(",");
+        field(sb, "entry_kind", finding.registryEntryKind != null ? finding.registryEntryKind : "UNKNOWN");
+        if (finding.registryEntryStride != null) {
+            sb.append(",\"entry_stride\":").append(finding.registryEntryStride);
+        }
+        if (finding.registryInitSite != null) {
+            sb.append(",");
+            field(sb, "init_site", finding.registryInitSite);
+        }
+        sb.append("}");
         sb.append("}");
     }
 

@@ -9,6 +9,7 @@ set "JAVA_BIN=java"
 if defined JAVA_HOME (
   if exist "%JAVA_HOME%\bin\java.exe" set "JAVA_BIN=%JAVA_HOME%\bin\java.exe"
 )
+call :require_java_21
 
 set "GHIDRA_HOME_ENV=%GHIDRA_HOME%"
 set "GHIDRA_HOME="
@@ -70,6 +71,52 @@ if not "%AWDP_JAVA_OPTS%"=="" set "JVM_OPTS=%JVM_OPTS% %AWDP_JAVA_OPTS%"
 "%JAVA_BIN%" %JVM_OPTS% -jar "%TOOL_ROOT%\lib\awdp-helper-tool-all.jar" %*
 
 endlocal
+
+exit /b 0
+
+:require_java_21
+set "JAVA_VERSION_LINE="
+for /f "usebackq delims=" %%V in (`"%JAVA_BIN%" -XshowSettings:properties -version 2^>^&1 ^| findstr /b /c:"    java.version = "`) do (
+  set "JAVA_VERSION_LINE=%%V"
+)
+if not defined JAVA_VERSION_LINE (
+  echo ERROR: Failed to detect Java version from %JAVA_BIN%. Please use JDK 21 or newer. 1>&2
+  exit /b 2
+)
+
+set "JAVA_VERSION_RAW="
+for /f "tokens=2 delims== " %%V in ("%JAVA_VERSION_LINE%") do (
+  set "JAVA_VERSION_RAW=%%V"
+)
+if not defined JAVA_VERSION_RAW (
+  echo ERROR: Failed to parse Java version from %JAVA_BIN%. Please use JDK 21 or newer. 1>&2
+  exit /b 2
+)
+
+set "JAVA_MAJOR="
+for /f "tokens=1,2 delims=." %%A in ("%JAVA_VERSION_RAW%") do (
+  if "%%A"=="1" (
+    set "JAVA_MAJOR=%%B"
+  ) else (
+    set "JAVA_MAJOR=%%A"
+  )
+)
+if not defined JAVA_MAJOR (
+  echo ERROR: Failed to parse Java major version from %JAVA_VERSION_RAW%. 1>&2
+  exit /b 2
+)
+
+set /a JAVA_MAJOR_NUM=%JAVA_MAJOR% >nul 2>&1
+if errorlevel 1 (
+  echo ERROR: Failed to parse Java major version from %JAVA_VERSION_RAW%. 1>&2
+  exit /b 2
+)
+
+if %JAVA_MAJOR_NUM% LSS 21 (
+  echo ERROR: Java 21 or newer is required, but found Java %JAVA_MAJOR_NUM% at %JAVA_BIN%. 1>&2
+  echo Please set JAVA_HOME to a JDK 21+ installation or put a compatible java on your PATH. 1>&2
+  exit /b 2
+)
 
 exit /b 0
 

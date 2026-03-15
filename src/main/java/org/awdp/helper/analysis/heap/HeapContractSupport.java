@@ -4,6 +4,7 @@ import ghidra.program.model.address.Address;
 import ghidra.program.model.pcode.HighVariable;
 import ghidra.program.model.pcode.PcodeOp;
 import ghidra.program.model.pcode.Varnode;
+import org.awdp.helper.types.NullWriteKind;
 
 import java.util.HashSet;
 import java.util.Set;
@@ -25,6 +26,18 @@ public final class HeapContractSupport {
             return null;
         }
         return vn.getOffset();
+    }
+
+    public static Long applyNullWriteDelta(Long explicitLen, NullWriteKind kind) {
+        if (explicitLen == null || kind == null || kind == NullWriteKind.NONE) {
+            return explicitLen;
+        }
+        return switch (kind) {
+            case AT_LEN_MINUS1 -> explicitLen;
+            case AT_LEN -> explicitLen + 1L;
+            case AT_LEN_PLUS1 -> explicitLen + 2L;
+            default -> explicitLen;
+        };
     }
 
     public static boolean relates(Varnode a, Varnode b) {
@@ -49,6 +62,50 @@ public final class HeapContractSupport {
         return isTransparentDerived(da.getInput(1), db.getInput(1)) ||
                 isTransparentDerived(db.getInput(1), da.getInput(1)) ||
                 sameStorage(da.getInput(1), db.getInput(1));
+    }
+
+    /**
+     * Returns a constant delta such that {@code expr == base + delta}, if the relation can be
+     * recovered through a narrow transparent/constant arithmetic slice.
+     */
+    public static Long constantDelta(Varnode expr, Varnode base) {
+        return constantDelta(expr, base, 8, new HashSet<>());
+    }
+
+    private static Long constantDelta(Varnode expr, Varnode base, int depth, Set<Varnode> seen) {
+        if (expr == null || base == null || depth < 0 || !seen.add(expr)) {
+            return null;
+        }
+        if (expr.equals(base) || sameStorage(expr, base)) {
+            return 0L;
+        }
+        PcodeOp def = expr.getDef();
+        if (def == null) {
+            return null;
+        }
+        int opc = def.getOpcode();
+        if (opc == PcodeOp.COPY || opc == PcodeOp.CAST || opc == PcodeOp.INT_ZEXT ||
+                opc == PcodeOp.INT_SEXT || opc == PcodeOp.SUBPIECE) {
+            return constantDelta(def.getInput(def.getNumInputs() - 1), base, depth - 1, seen);
+        }
+        if ((opc == PcodeOp.INT_ADD || opc == PcodeOp.INT_SUB) && def.getNumInputs() >= 2) {
+            Varnode left = def.getInput(0);
+            Varnode right = def.getInput(1);
+            if (right != null && right.isConstant()) {
+                Long inner = constantDelta(left, base, depth - 1, seen);
+                if (inner != null) {
+                    long c = right.getOffset();
+                    return opc == PcodeOp.INT_ADD ? inner + c : inner - c;
+                }
+            }
+            if (opc == PcodeOp.INT_ADD && left != null && left.isConstant()) {
+                Long inner = constantDelta(right, base, depth - 1, seen);
+                if (inner != null) {
+                    return inner + left.getOffset();
+                }
+            }
+        }
+        return null;
     }
 
     public static boolean sameStorage(Varnode a, Varnode b) {

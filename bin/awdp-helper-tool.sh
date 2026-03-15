@@ -9,6 +9,40 @@ if [[ -n "${JAVA_HOME:-}" && -x "${JAVA_HOME}/bin/java" ]]; then
   JAVA_BIN="${JAVA_HOME}/bin/java"
 fi
 
+read_java_major_version() {
+  local raw_version major_version
+  raw_version="$("$JAVA_BIN" -XshowSettings:properties -version 2>&1 | awk -F'= ' '/^[[:space:]]*java.version = / { print $2; exit }')"
+  if [[ -z "$raw_version" ]]; then
+    return 1
+  fi
+
+  major_version="${raw_version%%.*}"
+  if [[ "$raw_version" == 1.* ]]; then
+    major_version="$(printf '%s' "$raw_version" | cut -d. -f2)"
+  fi
+
+  if [[ "$major_version" =~ ^[0-9]+$ ]]; then
+    printf '%s' "$major_version"
+    return 0
+  fi
+
+  return 1
+}
+
+require_java_21() {
+  local java_major
+  if ! java_major="$(read_java_major_version)"; then
+    echo "ERROR: Failed to detect Java version from $JAVA_BIN. Please use JDK 21 or newer." >&2
+    exit 2
+  fi
+
+  if (( java_major < 21 )); then
+    echo "ERROR: Java 21 or newer is required, but found Java $java_major at $JAVA_BIN." >&2
+    echo "Please set JAVA_HOME to a JDK 21+ installation or put a compatible java on your PATH." >&2
+    exit 2
+  fi
+}
+
 read_required_ghidra_version() {
   local f="$TOOL_ROOT/ghidra-version.txt"
   if [[ -f "$f" ]]; then
@@ -157,6 +191,8 @@ if [[ -z "$GHIDRA_HOME" ]]; then
   echo "ERROR: Ghidra not found; set GHIDRA_HOME or ensure it exists under $TOOL_ROOT/ghidra" >&2
   exit 2
 fi
+
+require_java_21
 
 JVM_OPTS=(
   "-Xmx${AWDP_MAX_HEAP:-2G}"

@@ -138,11 +138,12 @@ public class AnalysisRunner {
             }
 
             // Heap analysis is analysis-only and attaches extra context for GUI inspection.
-            // It must not influence the JSON report or patch planning.
+            // It must not influence legacy findings or patch planning.
             try {
                 progress(progressListener, 85, "Analyzing heap-specific facts");
                 HeapProblemAnalysisEntrypoint entry = new HeapProblemAnalysisEntrypoint(loaded.program);
                 entry.analyze(ctx);
+                attachHeapFindings(model, ctx);
             } catch (Throwable t) {
                 if (Boolean.getBoolean("awdp.debug.heap.entry")) {
                     System.err.println("[debug][heap.entry] failed: " + t);
@@ -173,6 +174,58 @@ public class AnalysisRunner {
             return;
         }
         listener.onProgress(Math.max(0, Math.min(100, percent)), message != null ? message : "");
+    }
+
+    private static void attachHeapFindings(ResultModel model, AnalysisContext ctx) {
+        if (model == null || ctx == null) {
+            return;
+        }
+        java.util.List<org.awdp.helper.model.Finding> heapFindings = ctx.getHeapFindings();
+        if (heapFindings == null || heapFindings.isEmpty()) {
+            return;
+        }
+        for (org.awdp.helper.model.Finding heapFinding : heapFindings) {
+            if (heapFinding == null) {
+                continue;
+            }
+            ResultModel.HeapFinding projected = new ResultModel.HeapFinding();
+            projected.type = heapFinding.type != null ? heapFinding.type.name() : "UNKNOWN";
+            projected.severity = heapFinding.severity != null ? heapFinding.severity.name() : "UNKNOWN";
+            projected.function = heapFinding.fn != null ? heapFinding.fn.getName() : "unknown";
+            projected.callAddress = formatAddress(ctx, heapFinding.callsite);
+            projected.summary = heapFinding.summary;
+            projected.explanation = heapFinding.explanation;
+            projected.confidence = heapFinding.confidence != null && heapFinding.confidence.confidence != null
+                    ? heapFinding.confidence.confidence.name()
+                    : "UNRESOLVED";
+            if (heapFinding.registry != null) {
+                projected.registryName = heapFinding.registry.baseName;
+                projected.registryBase = formatAddress(ctx, heapFinding.registry.baseAddress);
+                projected.registryBaseKind = heapFinding.registry.baseKind != null
+                        ? heapFinding.registry.baseKind.name()
+                        : "UNKNOWN";
+                projected.registryEntryKind = heapFinding.registry.entryKind != null
+                        ? heapFinding.registry.entryKind.name()
+                        : "UNKNOWN";
+                projected.registryEntryStride = heapFinding.registry.entryStride > 0
+                        ? heapFinding.registry.entryStride
+                        : null;
+                projected.registryInitSite = heapFinding.registry.initSite != null
+                        ? formatAddress(ctx, heapFinding.registry.initSite)
+                        : null;
+            }
+            model.addHeapFinding(projected);
+        }
+    }
+
+    private static String formatAddress(AnalysisContext ctx, Address address) {
+        if (address == null) {
+            return "unknown";
+        }
+        if (ctx != null && ctx.formatter != null) {
+            return ctx.formatter.formatFreeAddress(address);
+        }
+        return "0x" + Long.toHexString(address.getOffset());
     }
 
     private static void maybeInjectDemoLegacyWrite(ResultModel beforeForInvariantHook, ResultModel afterForInvariantHook) {

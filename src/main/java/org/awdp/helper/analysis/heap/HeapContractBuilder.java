@@ -5,6 +5,11 @@ import org.awdp.helper.FunctionRoleFacts;
 import org.awdp.helper.HeapRegistry;
 import org.awdp.helper.HeapPtrArraySidecarAnalyzer;
 import org.awdp.helper.LayoutGuess;
+import org.awdp.helper.PointerSliceAnalyzer;
+import org.awdp.helper.SrcTerminatorAnalyzer;
+import org.awdp.helper.analysis.CallSite;
+import org.awdp.helper.evidence.EvidenceQuality;
+import org.awdp.helper.types.NullWriteKind;
 
 import ghidra.program.model.address.Address;
 import ghidra.program.model.listing.Function;
@@ -31,11 +36,13 @@ public final class HeapContractBuilder {
 
     private final Program program;
     private final PointeeFieldAccessResolver pointeeResolver;
+    private final SrcTerminatorAnalyzer srcTerminatorAnalyzer;
     private final Map<Function, HighFunction> highFunctionCache = new HashMap<>();
 
     public HeapContractBuilder(Program program) {
         this.program = program;
         this.pointeeResolver = program != null ? new PointeeFieldAccessResolver(program) : null;
+        this.srcTerminatorAnalyzer = program != null ? new SrcTerminatorAnalyzer(program, new PointerSliceAnalyzer(program)) : null;
     }
 
     private static final class AllocSite {
@@ -58,6 +65,18 @@ public final class HeapContractBuilder {
             this.sizeExpr = sizeExpr;
             this.reliable = reliable;
             this.relation = relation;
+            this.evidence = evidence;
+        }
+    }
+
+    private static final class SidecarSource {
+        final Varnode sizeExpr;
+        final boolean reliable;
+        final String evidence;
+
+        SidecarSource(Varnode sizeExpr, boolean reliable, String evidence) {
+            this.sizeExpr = sizeExpr;
+            this.reliable = reliable;
             this.evidence = evidence;
         }
     }
@@ -170,35 +189,39 @@ public final class HeapContractBuilder {
         FunctionRoleFacts.AllocHit alloc = allocSite != null ? allocSite.hit : null;
         PointeeSource pointeeSource = derivePointeeSource(fn, registry, objectPtrExpr, lenExpr,
                 pointeeByRegistry != null ? pointeeByRegistry.get(registry) : null);
+        SidecarSource sidecarSource = pointeeSource == null
+                ? deriveSidecarSource(key, fn, registry, sinkIdxExpr, lenExpr)
+                : null;
         Varnode reloadedAllocSizeExpr = pointeeSource == null
                 ? deriveStoredReloadSizeExpr(key, fn, lenExpr, alloc)
                 : null;
 
         Varnode objectSizeExpr = pointeeSource != null && pointeeSource.sizeExpr != null
                 ? pointeeSource.sizeExpr
+                : (sidecarSource != null && sidecarSource.sizeExpr != null
+                ? sidecarSource.sizeExpr
                 : (reloadedAllocSizeExpr != null
                 ? reloadedAllocSizeExpr
-                : (alloc != null ? alloc.allocSizeExpr : null));
+                : (alloc != null ? alloc.allocSizeExpr : null)));
         boolean fromPointee = pointeeSource != null && pointeeSource.sizeExpr != null;
-        boolean fromStoredReload = !fromPointee && reloadedAllocSizeExpr != null;
-        boolean fromAlloc = !fromPointee && !fromStoredReload && alloc != null && alloc.allocSizeExpr != null;
-        boolean fromSidecar = registry != null && registry.metadata != null &&
-                registry.metadata.containsKey(HeapPtrArraySidecarAnalyzer.META_SIZE_TABLE);
-        boolean reliable = fromPointee ? pointeeSource.reliable : (fromStoredReload || fromAlloc);
+        boolean fromSidecar = !fromPointee && sidecarSource != null && sidecarSource.sizeExpr != null;
+        boolean fromStoredReload = !fromPointee && !fromSidecar && reloadedAllocSizeExpr != null;
+        boolean fromAlloc = !fromPointee && !fromSidecar && !fromStoredReload && alloc != null && alloc.allocSizeExpr != null;
+        boolean reliable = fromPointee ? pointeeSource.reliable : (fromSidecar ? sidecarSource.reliable : (fromStoredReload || fromAlloc));
         Long objectMin = HeapContractSupport.minValue(objectSizeExpr);
         Long objectMax = HeapContractSupport.maxValue(objectSizeExpr);
 
         String evidence;
         if (fromPointee) {
             evidence = pointeeSource.evidence;
+        } else if (fromSidecar) {
+            evidence = sidecarSource.evidence;
         } else if (fromStoredReload) {
             evidence = "size_from_store_reload_of_alloc_size";
         } else if (fromAlloc) {
             evidence = allocSite != null && allocSite.function == key.function
                     ? "size_from_same_function_alloc"
                     : "size_from_registry_alloc_fallback";
-        } else if (fromSidecar) {
-            evidence = "size_from_sidecar_metadata";
         } else {
             evidence = "size_source_unknown";
         }
@@ -217,6 +240,50 @@ public final class HeapContractBuilder {
                 pointeeSource != null ? pointeeSource.relation : null,
                 reliable,
                 evidence);
+    }
+
+    private SidecarSource deriveSidecarSource(HeapSinkKey key,
+                                              Function fn,
+                                              HeapRegistry registry,
+                                              Varnode sinkIdxExpr,
+                                              Varnode lenExpr) {
+        if (program == null || fn == null || registry == null || registry.metadata == null || lenExpr == null) {
+            return null;
+        }
+        Object meta = registry.metadata.get(HeapPtrArraySidecarAnalyzer.META_SIZE_TABLE);
+        if (!(meta instanceof org.awdp.helper.PtrArraySidecarTable table)) {
+            return null;
+        }
+        Varnode sizeExpr = HeapPtrArraySidecarAnalyzer.findTableLoadExpr(program, lenExpr, table);
+        if (sizeExpr == null) {
+            return null;
+        }
+        boolean reliable = isLenCoupledToSidecar(registry, fn, key != null ? key.sinkRole : null) ||
+                sameSlot(sinkIdxExpr, HeapPtrArraySidecarAnalyzer.findTableIdxExpr(program, sizeExpr, table));
+        String evidence = String.format(Locale.ROOT,
+                "size_from_sidecar_table base=%s entryOff=0x%x note=%s",
+                table.baseName != null ? table.baseName : String.valueOf(table.baseAddress),
+                table.entryOffset,
+                table.note != null ? table.note : "none");
+        return new SidecarSource(sizeExpr, reliable, evidence);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static boolean isLenCoupledToSidecar(HeapRegistry registry,
+                                                 Function fn,
+                                                 HeapSinkKey.SinkRole sinkRole) {
+        if (registry == null || registry.metadata == null || fn == null || fn.getEntryPoint() == null || sinkRole == null) {
+            return false;
+        }
+        long ep = fn.getEntryPoint().getOffset();
+        String key = sinkRole == HeapSinkKey.SinkRole.EDIT
+                ? HeapPtrArraySidecarAnalyzer.META_LEN_COUPLED_EDIT_FNS
+                : HeapPtrArraySidecarAnalyzer.META_LEN_COUPLED_SHOW_FNS;
+        Object v = registry.metadata.get(key);
+        if (v instanceof Set<?> s && s.contains(ep)) {
+            return true;
+        }
+        return false;
     }
 
     private Varnode deriveStoredReloadSizeExpr(HeapSinkKey key,
@@ -536,11 +603,15 @@ public final class HeapContractBuilder {
         boolean lenConst = lenExpr != null && lenExpr.isConstant();
         Long min = HeapContractSupport.minValue(lenExpr);
         Long max = HeapContractSupport.maxValue(lenExpr);
+        NullWriteKind nullWriteKind = eh != null ? eh.nullWriteKind : NullWriteKind.NONE;
+        Long effectiveMin = HeapContractSupport.applyNullWriteDelta(min, nullWriteKind);
+        Long effectiveMax = HeapContractSupport.applyNullWriteDelta(max, nullWriteKind);
         String evidence = String.format(Locale.ROOT,
-                "api=%s lenCtl=%s wrapperLenGuard=%s",
+                "api=%s lenCtl=%s wrapperLenGuard=%s nullWrite=%s",
                 eh != null ? String.valueOf(eh.writeApi) : "?",
                 eh != null && eh.lenUserControlled ? "true" : "false",
-                eh != null && eh.wrapperLenNonZeroGuarded ? "true" : "false");
+                eh != null && eh.wrapperLenNonZeroGuarded ? "true" : "false",
+                nullWriteKind);
         return new HeapWriteContract(
                 key,
                 eh != null && eh.writeApi != null ? eh.writeApi.name().toLowerCase(Locale.ROOT) : "other",
@@ -548,6 +619,9 @@ public final class HeapContractBuilder {
                 lenExpr,
                 min,
                 max,
+                effectiveMin,
+                effectiveMax,
+                nullWriteKind,
                 eh != null && eh.lenUserControlled,
                 lenConst,
                 eh != null && eh.lenControlSource != null && eh.lenControlSource.contains("param"),
@@ -556,15 +630,41 @@ public final class HeapContractBuilder {
                 evidence);
     }
 
-    private static HeapReadContract buildReadContract(HeapSinkKey key, FunctionRoleFacts.ShowHit sh) {
+    private HeapReadContract buildReadContract(HeapSinkKey key, FunctionRoleFacts.ShowHit sh) {
         Varnode lenExpr = sh != null ? sh.lenExpr : null;
         boolean lenConst = lenExpr != null && lenExpr.isConstant();
         Long min = HeapContractSupport.minValue(lenExpr);
         Long max = HeapContractSupport.maxValue(lenExpr);
+        Long effectiveMin = min;
+        Long effectiveMax = max;
+        EvidenceQuality.Confidence terminatorConfidence = EvidenceQuality.Confidence.UNRESOLVED;
+        String terminatorEvidence = null;
+        if (sh != null && lenExpr == null && isStringConsumer(sh.outputApi) && srcTerminatorAnalyzer != null &&
+                key != null && key.function != null && sh.callsite != null && sh.srcExpr != null) {
+            HighFunction hf = highFunctionCache.computeIfAbsent(key.function, FunctionUtils::getHighFunction);
+            PcodeOpAST callOp = findCallOp(hf, sh.callsite);
+            if (hf != null && callOp != null) {
+                SrcTerminatorAnalyzer.TerminatorFact tf = srcTerminatorAnalyzer.analyze(
+                        new CallSite(key.function, hf, callOp, sh.callsite, sh.outputApi.name().toLowerCase(Locale.ROOT)),
+                        sh.srcExpr);
+                if (tf != null && tf.boundValue() != null) {
+                    long footprint = tf.boundValue() + 1L;
+                    terminatorConfidence = tf.quality() != null ? tf.quality() : EvidenceQuality.Confidence.UNRESOLVED;
+                    if (tf.boundKind() == SrcTerminatorAnalyzer.BoundKind.EQUAL) {
+                        effectiveMin = footprint;
+                        effectiveMax = footprint;
+                    } else if (tf.boundKind() == SrcTerminatorAnalyzer.BoundKind.UPPER) {
+                        effectiveMax = footprint;
+                    }
+                    terminatorEvidence = tf.evidence();
+                }
+            }
+        }
         String evidence = String.format(Locale.ROOT,
-                "api=%s lenConst=%s",
+                "api=%s lenConst=%s terminator=%s",
                 sh != null ? String.valueOf(sh.outputApi) : "?",
-                lenConst ? "true" : "false");
+                lenConst ? "true" : "false",
+                terminatorEvidence != null ? terminatorEvidence : "none");
         return new HeapReadContract(
                 key,
                 sh != null && sh.outputApi != null ? sh.outputApi.name().toLowerCase(Locale.ROOT) : "other",
@@ -572,9 +672,29 @@ public final class HeapContractBuilder {
                 lenExpr,
                 min,
                 max,
+                effectiveMin,
+                effectiveMax,
+                terminatorConfidence,
                 false,
                 lenConst,
                 sh != null && sh.srcExpr != null,
                 evidence);
+    }
+
+    private static boolean isStringConsumer(org.awdp.helper.CanonicalApi api) {
+        return api == org.awdp.helper.CanonicalApi.PUTS || api == org.awdp.helper.CanonicalApi.PRINTF;
+    }
+
+    private static PcodeOpAST findCallOp(HighFunction hf, Address callsite) {
+        if (hf == null || callsite == null) {
+            return null;
+        }
+        for (PcodeOpAST op : iterable(hf)) {
+            Address at = op != null && op.getSeqnum() != null ? op.getSeqnum().getTarget() : null;
+            if (at != null && at.equals(callsite) && (op.getOpcode() == PcodeOp.CALL || op.getOpcode() == PcodeOp.CALLIND)) {
+                return op;
+            }
+        }
+        return null;
     }
 }

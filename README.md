@@ -1,6 +1,6 @@
 # AWDP-Helper-Tool
 
-一个基于 Java 17 + Ghidra 的可分发安全分析/自动修补工具（面向 ELF：dangling pointers、stack overflow、危险调用等）。
+一个基于 Java 21 + Ghidra 的可分发安全分析/自动修补工具（面向 ELF：dangling pointers、stack overflow、危险调用等）。
 
 **分发包不包含 Ghidra 本体**，首次运行时如果未检测到本地 Ghidra，会自动从官方 GitHub Release 下载并解压到工具目录。
 
@@ -38,7 +38,7 @@ Windows：
 bin\awdp-helper-tool.bat [args...]
 ```
 
-要求：本机需要 **Java 17**（脚本会优先使用 `JAVA_HOME`，否则使用系统 `java`）。
+要求：本机需要 **Java 21 或更高版本**（脚本会优先使用 `JAVA_HOME`，否则使用系统 `java`）。
 
 ### Ghidra 位置/下载行为
 
@@ -53,6 +53,8 @@ bin\awdp-helper-tool.bat [args...]
 ```bash
 ./gradlew releaseZip
 ```
+
+如果本机没有安装 JDK 21，Gradle 会按项目配置自动下载匹配的 JDK 21 到 `~/.gradle/jdks/` 后再继续构建。
 
 产物：
 

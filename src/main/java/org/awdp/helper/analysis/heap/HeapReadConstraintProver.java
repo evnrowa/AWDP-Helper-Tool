@@ -1,6 +1,7 @@
 package org.awdp.helper.analysis.heap;
 
 import org.awdp.helper.GuardFacts;
+import org.awdp.helper.evidence.EvidenceQuality;
 
 import java.util.List;
 
@@ -20,10 +21,37 @@ public final class HeapReadConstraintProver {
         }
 
         if (object != null && object.reliable && object.objectSizeExpr != null && read.lenExpr != null) {
+            if (hasStrongTerminatorProof(read) &&
+                    read.effectiveReadMax != null && object.objectSizeMin != null &&
+                    read.effectiveReadMax <= object.objectSizeMin) {
+                return new HeapProofResult(key, HeapProofResult.Verdict.PROVED_SAFE,
+                        "effective_read_within_object_size",
+                        "effective read footprint <= object_size");
+            }
+            if (hasStrongTerminatorProof(read) &&
+                    read.effectiveReadMin != null && object.objectSizeMax != null &&
+                    read.effectiveReadMin > object.objectSizeMax) {
+                return new HeapProofResult(key, HeapProofResult.Verdict.PROVED_OOB,
+                        "effective_read_exceeds_object_size",
+                        "effective read footprint > object_size");
+            }
             if (HeapContractSupport.relates(read.lenExpr, object.objectSizeExpr)) {
                 return new HeapProofResult(key, HeapProofResult.Verdict.PROVED_SAFE,
                         "len_aliases_object_size",
                         "read_len directly aliases object_size");
+            }
+            Long delta = HeapContractSupport.constantDelta(read.lenExpr, object.objectSizeExpr);
+            if (delta != null) {
+                if (delta > 0) {
+                    return new HeapProofResult(key, HeapProofResult.Verdict.POSSIBLE_OOB,
+                            "len_exceeds_object_size_by_const",
+                            "read_len = object_size + " + delta);
+                }
+                if (delta < 0) {
+                    return new HeapProofResult(key, HeapProofResult.Verdict.UNKNOWN,
+                            "len_is_object_size_minus_const",
+                            "read_len = object_size - " + (-delta) + " but const-delta arithmetic alone is not treated as strict proof");
+                }
             }
             if (read.readMax != null && object.objectSizeMin != null && read.readMax <= object.objectSizeMin) {
                 return new HeapProofResult(key, HeapProofResult.Verdict.PROVED_SAFE,
@@ -34,6 +62,23 @@ public final class HeapReadConstraintProver {
                 return new HeapProofResult(key, HeapProofResult.Verdict.PROVED_OOB,
                         "constant_len_exceeds_object_size",
                         "constant read_len > object_size");
+            }
+        }
+
+        if (object != null && object.reliable && object.objectSizeExpr != null && read.lenExpr == null) {
+            if (hasStrongTerminatorProof(read) &&
+                    read.effectiveReadMax != null && object.objectSizeMin != null &&
+                    read.effectiveReadMax <= object.objectSizeMin) {
+                return new HeapProofResult(key, HeapProofResult.Verdict.PROVED_SAFE,
+                        "terminator_bound_read_within_object_size",
+                        "string-consumer read footprint <= object_size");
+            }
+            if (hasStrongTerminatorProof(read) &&
+                    read.effectiveReadMin != null && object.objectSizeMax != null &&
+                    read.effectiveReadMin > object.objectSizeMax) {
+                return new HeapProofResult(key, HeapProofResult.Verdict.PROVED_OOB,
+                        "terminator_bound_read_exceeds_object_size",
+                        "string-consumer read footprint > object_size");
             }
         }
 
@@ -94,5 +139,9 @@ public final class HeapReadConstraintProver {
             }
         }
         return false;
+    }
+
+    private static boolean hasStrongTerminatorProof(HeapReadContract read) {
+        return read != null && read.terminatorConfidence == EvidenceQuality.Confidence.STRONG;
     }
 }

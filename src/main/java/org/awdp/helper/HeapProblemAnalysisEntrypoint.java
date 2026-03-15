@@ -187,7 +187,7 @@ public final class HeapProblemAnalysisEntrypoint {
                 readProofs = rp;
             }
 
-            // Step 7: Findings (analysis-only, facts-only)
+                // Step 7: Findings (analysis-only source data, facts-only)
             HeapFindingsAnalyzer fa = new HeapFindingsAnalyzer();
             ctx.attachHeapFindings(fa.analyzeAll(regs, roleFacts, guardFacts, layoutGuesses, closureResults, danglingSlotEv,
                     rr != null ? rr.nonRegistryWriteHits : null, growableInputFacts, contractResult, sinkGuardContracts, writeProofs, readProofs));

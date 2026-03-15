@@ -41,6 +41,7 @@ public final class AllHeapHolesHarness {
 
     private int passCount = 0;
     private int failCount = 0;
+    private boolean heapJsonContractChecked = false;
 
     private static final class MustRule {
         final FindingType type;
@@ -69,13 +70,6 @@ public final class AllHeapHolesHarness {
         ForbidRule(FindingType type, Severity severity) {
             this.type = Objects.requireNonNull(type);
             this.severity = severity;
-        }
-
-        boolean matches(Finding f) {
-            if (f == null || f.type != type) {
-                return false;
-            }
-            return severity == null || f.severity == severity;
         }
 
         @Override
@@ -412,6 +406,8 @@ public final class AllHeapHolesHarness {
                     }
                 }
 
+                maybeAssertHeapJsonContract(outElf.toFile(), findings);
+
                 testPass();
             } finally {
                 ar.loader.close();
@@ -460,6 +456,180 @@ public final class AllHeapHolesHarness {
             n++;
         }
         return n;
+    }
+
+    private void maybeAssertHeapJsonContract(File elf, List<Finding> findings) throws Exception {
+        if (heapJsonContractChecked || elf == null || findings == null || findings.isEmpty()) {
+            return;
+        }
+
+        AnalysisRunner.Result result = new AnalysisRunner().analyze(elf, AddressStyle.GHIDRA);
+        String json = result != null ? result.getJson() : null;
+        if (json == null || json.isBlank()) {
+            throw new AssertionError("heap JSON contract failed: missing analysis JSON");
+        }
+
+        String heapFindingsJson = extractTopLevelArray(json, "heap_findings");
+        if (heapFindingsJson == null) {
+            throw new AssertionError("heap JSON contract failed: missing heap_findings array\n" + preview(json, 400));
+        }
+
+        List<Finding> concrete = new java.util.ArrayList<>();
+        for (Finding finding : findings) {
+            if (finding != null) {
+                concrete.add(finding);
+            }
+        }
+        if (concrete.isEmpty()) {
+            throw new AssertionError("heap JSON contract failed: no concrete heap finding available");
+        }
+
+        List<String> heapFindingObjects = extractTopLevelObjects(heapFindingsJson);
+        if (heapFindingObjects.size() != concrete.size()) {
+            throw new AssertionError("heap JSON contract failed: expected " + concrete.size() +
+                    " projected heap findings but got " + heapFindingObjects.size() + "\n" +
+                    preview(heapFindingsJson, 400));
+        }
+
+        for (Finding expected : concrete) {
+            String expectedType = "\"type\":\"" + expected.type.name() + "\"";
+            String expectedSeverity = "\"severity\":\"" + expected.severity.name() + "\"";
+            String expectedFunction = "\"function\":\"" +
+                    escapeJson(expected.fn != null ? expected.fn.getName() : "unknown") + "\"";
+            boolean matched = false;
+            for (String objectJson : heapFindingObjects) {
+                if (objectJson.contains(expectedType) &&
+                        objectJson.contains(expectedSeverity) &&
+                        objectJson.contains(expectedFunction)) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                throw new AssertionError("heap JSON contract failed: projected heap finding missing expected type/severity/function\n" +
+                        preview(heapFindingsJson, 400));
+            }
+        }
+        heapJsonContractChecked = true;
+    }
+
+    private static List<String> extractTopLevelObjects(String jsonArray) {
+        List<String> out = new java.util.ArrayList<>();
+        if (jsonArray == null || jsonArray.isBlank()) {
+            return out;
+        }
+        int depth = 0;
+        int objectStart = -1;
+        boolean inString = false;
+        boolean escaped = false;
+        for (int i = 0; i < jsonArray.length(); i++) {
+            char ch = jsonArray.charAt(i);
+            if (inString) {
+                if (escaped) {
+                    escaped = false;
+                } else if (ch == '\\') {
+                    escaped = true;
+                } else if (ch == '"') {
+                    inString = false;
+                }
+                continue;
+            }
+            if (ch == '"') {
+                inString = true;
+                continue;
+            }
+            if (ch == '{') {
+                if (depth == 0) {
+                    objectStart = i;
+                }
+                depth++;
+            } else if (ch == '}') {
+                depth--;
+                if (depth == 0 && objectStart >= 0) {
+                    out.add(jsonArray.substring(objectStart, i + 1));
+                    objectStart = -1;
+                }
+            }
+        }
+        return out;
+    }
+
+    private static String escapeJson(String value) {
+        if (value == null || value.isEmpty()) {
+            return value != null ? value : "";
+        }
+        StringBuilder sb = new StringBuilder(value.length() + 8);
+        for (int i = 0; i < value.length(); i++) {
+            char ch = value.charAt(i);
+            switch (ch) {
+                case '\\' -> sb.append("\\\\");
+                case '"' -> sb.append("\\\"");
+                case '\b' -> sb.append("\\b");
+                case '\f' -> sb.append("\\f");
+                case '\n' -> sb.append("\\n");
+                case '\r' -> sb.append("\\r");
+                case '\t' -> sb.append("\\t");
+                default -> {
+                    if (ch < 0x20) {
+                        sb.append(String.format("\\u%04x", (int) ch));
+                    } else {
+                        sb.append(ch);
+                    }
+                }
+            }
+        }
+        return sb.toString();
+    }
+
+    private static String extractTopLevelArray(String json, String name) {
+        if (json == null || name == null || name.isBlank()) {
+            return null;
+        }
+        String needle = "\"" + name + "\":[";
+        int start = json.indexOf(needle);
+        if (start < 0) {
+            return null;
+        }
+        int i = start + needle.length() - 1;
+        int depth = 0;
+        boolean inString = false;
+        boolean escaped = false;
+        for (; i < json.length(); i++) {
+            char ch = json.charAt(i);
+            if (inString) {
+                if (escaped) {
+                    escaped = false;
+                } else if (ch == '\\') {
+                    escaped = true;
+                } else if (ch == '"') {
+                    inString = false;
+                }
+                continue;
+            }
+            if (ch == '"') {
+                inString = true;
+                continue;
+            }
+            if (ch == '[') {
+                depth++;
+            } else if (ch == ']') {
+                depth--;
+                if (depth == 0) {
+                    return json.substring(start + needle.length() - 1, i + 1);
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String preview(String text, int maxLen) {
+        if (text == null) {
+            return "<null>";
+        }
+        if (text.length() <= maxLen) {
+            return text;
+        }
+        return text.substring(0, Math.max(0, maxLen)) + "...";
     }
 
     private static void compileToElf(Path cFile, Path outElf) throws Exception {

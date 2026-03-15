@@ -462,9 +462,9 @@ public final class HeapPtrArraySidecarAnalyzer {
     /**
      * Check whether a len varnode flows from a LOAD of table[idx].
      */
-    private static boolean lenFlowsFromTableLoad(Program program, Varnode lenExpr, PtrArraySidecarTable table) {
+    public static Varnode findTableLoadExpr(Program program, Varnode lenExpr, PtrArraySidecarTable table) {
         if (program == null || lenExpr == null || table == null || table.baseAddress == null || table.baseKind == null) {
-            return false;
+            return null;
         }
 
         // Traverse def graph for a few steps to find a LOAD feeding len.
@@ -500,7 +500,7 @@ public final class HeapPtrArraySidecarAnalyzer {
                         HeapRegistryRoleAnalyzer.RegistryAccess ra =
                                 HeapRegistryRoleAnalyzer.RegistryAccess.parse(program, null, addr, List.of(tmp));
                         if (ra != null && ra.offsetWithinEntry == table.entryOffset) {
-                            return true;
+                            return v;
                         }
                     }
                 } else {
@@ -511,7 +511,7 @@ public final class HeapPtrArraySidecarAnalyzer {
                             && pa.baseAddress.equals(table.baseAddress)
                             && pa.stride == table.stride
                             && pa.displacement == table.entryOffset) {
-                        return true;
+                        return v;
                     }
                 }
             }
@@ -532,7 +532,33 @@ public final class HeapPtrArraySidecarAnalyzer {
             }
         }
 
-        return false;
+        return null;
+    }
+
+    public static Varnode findTableIdxExpr(Program program, Varnode tableLoadExpr, PtrArraySidecarTable table) {
+        if (program == null || tableLoadExpr == null || table == null) {
+            return null;
+        }
+        PcodeOp def = tableLoadExpr.getDef();
+        if (def == null || def.getOpcode() != PcodeOp.LOAD || def.getNumInputs() < 2) {
+            return null;
+        }
+        Varnode addr = def.getInput(1);
+        if (table.entryOffset != 0) {
+            HeapRegistry tmp = tempRegistryForTable(table);
+            HeapRegistryRoleAnalyzer.RegistryAccess ra =
+                    tmp != null ? HeapRegistryRoleAnalyzer.RegistryAccess.parse(program, null, addr, List.of(tmp)) : null;
+            return ra != null ? ra.idxExpr : null;
+        }
+        GlobalIndexedAccess.Parsed pa = GlobalIndexedAccess.parse(program, addr);
+        return pa != null ? pa.idxExpr : null;
+    }
+
+    /**
+     * Check whether a len varnode flows from a LOAD of table[idx].
+     */
+    private static boolean lenFlowsFromTableLoad(Program program, Varnode lenExpr, PtrArraySidecarTable table) {
+        return findTableLoadExpr(program, lenExpr, table) != null;
     }
 
     private static HeapRegistry tempRegistryForTable(PtrArraySidecarTable table) {

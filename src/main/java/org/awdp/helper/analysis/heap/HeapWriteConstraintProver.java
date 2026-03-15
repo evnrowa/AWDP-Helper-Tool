@@ -1,6 +1,7 @@
 package org.awdp.helper.analysis.heap;
 
 import org.awdp.helper.GuardFacts;
+import org.awdp.helper.types.NullWriteKind;
 
 import java.util.List;
 
@@ -20,10 +21,40 @@ public final class HeapWriteConstraintProver {
         }
 
         if (object != null && object.reliable && object.objectSizeExpr != null && write.lenExpr != null) {
+            if (write.effectiveWriteMax != null && object.objectSizeMin != null &&
+                    write.effectiveWriteMax <= object.objectSizeMin) {
+                return new HeapProofResult(key, HeapProofResult.Verdict.PROVED_SAFE,
+                        "effective_write_within_object_size",
+                        "effective write footprint <= object_size");
+            }
+            if (write.effectiveWriteMin != null && object.objectSizeMax != null &&
+                    write.effectiveWriteMin > object.objectSizeMax) {
+                return new HeapProofResult(key, HeapProofResult.Verdict.PROVED_OOB,
+                        "effective_write_exceeds_object_size",
+                        "effective write footprint > object_size");
+            }
             if (HeapContractSupport.relates(write.lenExpr, object.objectSizeExpr)) {
+                if (expandsFootprint(write.nullWriteKind)) {
+                    return new HeapProofResult(key, HeapProofResult.Verdict.UNKNOWN,
+                            "len_aliases_object_size_but_nullwrite_expands_footprint",
+                            "explicit len aliases object_size but implicit terminator changes effective footprint");
+                }
                 return new HeapProofResult(key, HeapProofResult.Verdict.PROVED_SAFE,
                         "len_aliases_object_size",
                         "write_len directly aliases object_size");
+            }
+            Long delta = HeapContractSupport.constantDelta(write.lenExpr, object.objectSizeExpr);
+            if (delta != null) {
+                if (delta > 0) {
+                    return new HeapProofResult(key, HeapProofResult.Verdict.POSSIBLE_OOB,
+                            "len_exceeds_object_size_by_const",
+                            "write_len = object_size + " + delta);
+                }
+                if (delta < 0) {
+                    return new HeapProofResult(key, HeapProofResult.Verdict.UNKNOWN,
+                            "len_is_object_size_minus_const",
+                            "write_len = object_size - " + (-delta) + " but const-delta arithmetic alone is not treated as strict proof");
+                }
             }
             if (write.writeMax != null && object.objectSizeMin != null && write.writeMax <= object.objectSizeMin) {
                 return new HeapProofResult(key, HeapProofResult.Verdict.PROVED_SAFE,
@@ -100,5 +131,9 @@ public final class HeapWriteConstraintProver {
             }
         }
         return false;
+    }
+
+    private static boolean expandsFootprint(NullWriteKind kind) {
+        return kind == NullWriteKind.AT_LEN || kind == NullWriteKind.AT_LEN_PLUS1;
     }
 }
