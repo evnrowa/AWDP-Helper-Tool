@@ -197,7 +197,7 @@ public final class HeapSinkGuardAnalyzer {
         if (destOff == Long.MIN_VALUE) {
             return false;
         }
-        boolean sinkExecutesWhenCondTrue = destOff > sinkOff;
+        boolean sinkExecutesWhenCondTrue = destOff < sinkOff;
         return cmp.inverted ^ sinkExecutesWhenCondTrue;
     }
 

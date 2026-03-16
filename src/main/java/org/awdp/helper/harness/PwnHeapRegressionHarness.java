@@ -32,6 +32,8 @@ public final class PwnHeapRegressionHarness {
         List<String> failures = new ArrayList<>();
         require(findings, "FUN_0010181b", "IDX_UPPER_BOUND_OFF_BY_ONE", failures);
         require(findings, "FUN_00102cd6", "IDX_NEGATIVE_BYPASS", failures);
+        forbid(findings, "FUN_00102040", "OOB_WRITE_POSSIBLE", failures);
+        forbid(findings, "FUN_001028d7", "IDX_NEGATIVE_BYPASS", failures);
         forbid(findings, "FUN_001028d7", "OOB_WRITE_POSSIBLE", failures);
 
         if (!failures.isEmpty()) {

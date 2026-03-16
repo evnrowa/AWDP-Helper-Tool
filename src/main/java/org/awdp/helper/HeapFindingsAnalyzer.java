@@ -252,9 +252,11 @@ public final class HeapFindingsAnalyzer {
                 }
 
                 Long registryCapacity = registryCapacity(registry);
+                if (registryCapacity == null) {
+                    registryCapacity = fallbackRegistryCapacity(guardsByFn, rolesByFn);
+                }
                 if (registryCapacity != null && registryCapacity > 0 &&
                         gf.idxUpperBoundConst != null && gf.idxUpperBoundConst >= registryCapacity &&
-                        gf.idxGuard != GuardFacts.GuardStrength.FULL &&
                         rsForIdx != null && rsForIdx.roles.contains(FunctionRoleFacts.Role.ALLOC)) {
                     String summary = "索引上界存在 off-by-one，允许落到 registry 尾后槽位";
                     String evidence = String.format(Locale.ROOT,
@@ -1139,6 +1141,31 @@ public final class HeapFindingsAnalyzer {
             return v > 0 ? v : null;
         }
         return null;
+    }
+
+    private static Long fallbackRegistryCapacity(Map<Function, GuardFacts> guardsByFn,
+                                                 Map<Function, FnRoleSummary> rolesByFn) {
+        if (guardsByFn == null || guardsByFn.isEmpty()) {
+            return null;
+        }
+        Long best = null;
+        for (Map.Entry<Function, GuardFacts> entry : guardsByFn.entrySet()) {
+            Function fn = entry.getKey();
+            GuardFacts gf = entry.getValue();
+            FnRoleSummary rs = rolesByFn != null ? rolesByFn.get(fn) : null;
+            if (gf == null || gf.idxUpperBoundConst == null || gf.idxUpperBoundConst < 0 || rs == null) {
+                continue;
+            }
+            if (rs.roles.contains(FunctionRoleFacts.Role.ALLOC)) {
+                continue;
+            }
+            if (!(rs.hasEdit || rs.hasShow || rs.hasDelete)) {
+                continue;
+            }
+            long inferred = gf.idxUpperBoundConst + 1L;
+            best = best == null ? inferred : Math.max(best, inferred);
+        }
+        return best;
     }
 
     private static boolean isLenCoupledToSidecarSize(HeapRegistry registry,

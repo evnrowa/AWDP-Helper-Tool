@@ -3,6 +3,7 @@ package org.awdp.helper.analysis.heap;
 import org.awdp.helper.FunctionUtils;
 import org.awdp.helper.FunctionRoleFacts;
 import org.awdp.helper.CallsiteClassifier;
+import org.awdp.helper.ControlFlowAnalyzer;
 import org.awdp.helper.HeapRegistry;
 import org.awdp.helper.HeapPtrArraySidecarAnalyzer;
 import org.awdp.helper.InputBufFact;
@@ -48,6 +49,7 @@ public final class HeapContractBuilder {
     private final PointerSliceAnalyzer pointerSliceAnalyzer;
     private final InputBufFactIndex inputBufFactIndex;
     private final Map<Function, HighFunction> highFunctionCache = new HashMap<>();
+    private final ControlFlowAnalyzer cfg;
 
     public HeapContractBuilder(Program program) {
         this(program, null);
@@ -59,6 +61,7 @@ public final class HeapContractBuilder {
         this.pointeeResolver = program != null ? new PointeeFieldAccessResolver(program) : null;
         this.srcTerminatorAnalyzer = program != null ? new SrcTerminatorAnalyzer(program, pointerSliceAnalyzer) : null;
         this.inputBufFactIndex = inputBufFactIndex;
+        this.cfg = program != null ? new ControlFlowAnalyzer(program) : null;
     }
 
     private static final class AllocSite {
@@ -622,6 +625,9 @@ public final class HeapContractBuilder {
         if (max == null) {
             max = inferInputBoundMax(lenExpr, 8, new HashSet<>());
         }
+        if (max == null) {
+            max = inferDominatingClampMax(key, lenExpr);
+        }
         NullWriteKind nullWriteKind = eh != null ? eh.nullWriteKind : NullWriteKind.NONE;
         Long effectiveMin = HeapContractSupport.applyNullWriteDelta(min, nullWriteKind);
         Long effectiveMax = HeapContractSupport.applyNullWriteDelta(max, nullWriteKind);
@@ -749,13 +755,13 @@ public final class HeapContractBuilder {
                 clampConst = clampConst == null ? in.getOffset() : Math.max(clampConst, in.getOffset());
             }
         }
-        if (best != null && skippedSelfArm) {
+        if (best != null && skippedSelfArm && !sawUnknown) {
             return clampConst != null ? Math.max(best, clampConst) : best;
         }
         if (!sawUnknown) {
             return best;
         }
-        return best;
+        return null;
     }
 
     private static boolean isPhiSelfArm(Varnode phiOut, Varnode in) {
@@ -909,5 +915,210 @@ public final class HeapContractBuilder {
             }
         }
         return null;
+    }
+
+    private Long inferDominatingClampMax(HeapSinkKey key, Varnode lenExpr) {
+        if (cfg == null || key == null || key.function == null || key.sinkCallsite == null || lenExpr == null) {
+            return null;
+        }
+        HighFunction hf = highFunctionCache.computeIfAbsent(key.function, FunctionUtils::getHighFunction);
+        if (hf == null) {
+            return null;
+        }
+
+        Long best = null;
+        for (PcodeOpAST op : iterable(hf)) {
+            if (op == null || op.getOpcode() != PcodeOp.CBRANCH || op.getNumInputs() < 2) {
+                continue;
+            }
+            Address branchSite = op.getSeqnum() != null ? op.getSeqnum().getTarget() : null;
+            if (branchSite == null || branchSite.getOffset() >= key.sinkCallsite.getOffset()) {
+                continue;
+            }
+            if (!cfg.dominates(key.function, branchSite, key.sinkCallsite)) {
+                continue;
+            }
+            CompareInfo cmp = extractSupportedCompareFromCondition(op.getInput(1));
+            if (cmp == null || cmp.compareOp == null) {
+                continue;
+            }
+            BranchUpperBound upper = extractUpperBoundForSinkPath(cmp, op, key.sinkCallsite);
+            if (upper == null || !exprProvenLeConst(lenExpr, upper.subject, upper.maxConst, 8, new HashSet<>())) {
+                continue;
+            }
+            best = best == null ? upper.maxConst : Math.min(best, upper.maxConst);
+        }
+        return best;
+    }
+
+    private boolean exprProvenLeConst(Varnode expr, Varnode subject, long maxConst, int depth, Set<Varnode> seen) {
+        if (expr == null || depth < 0 || !seen.add(expr)) {
+            return false;
+        }
+        Long direct = HeapContractSupport.maxValue(expr);
+        if (direct != null && direct <= maxConst) {
+            return true;
+        }
+        if (subject != null && HeapContractSupport.relates(expr, subject)) {
+            return true;
+        }
+        PcodeOp def = expr.getDef();
+        if (def == null) {
+            return false;
+        }
+        return switch (def.getOpcode()) {
+            case PcodeOp.COPY, PcodeOp.CAST, PcodeOp.INT_ZEXT, PcodeOp.INT_SEXT, PcodeOp.SUBPIECE, PcodeOp.INDIRECT ->
+                    exprProvenLeConst(def.getInput(0), subject, maxConst, depth - 1, seen);
+            case PcodeOp.MULTIEQUAL -> phiArmsProvenLeConst(expr, def, subject, maxConst, depth - 1, seen);
+            default -> false;
+        };
+    }
+
+    private boolean phiArmsProvenLeConst(Varnode phiOut,
+                                         PcodeOp def,
+                                         Varnode subject,
+                                         long maxConst,
+                                         int depth,
+                                         Set<Varnode> seen) {
+        if (def == null || def.getNumInputs() <= 0 || depth < 0) {
+            return false;
+        }
+        boolean sawArm = false;
+        for (int i = 0; i < def.getNumInputs(); i++) {
+            Varnode in = def.getInput(i);
+            if (isPhiSelfArm(phiOut, in)) {
+                continue;
+            }
+            sawArm = true;
+            if (!exprProvenLeConst(in, subject, maxConst, depth, new HashSet<>(seen))) {
+                return false;
+            }
+        }
+        return sawArm;
+    }
+
+    private record CompareInfo(PcodeOpAST compareOp, Varnode x, Varnode y, boolean inverted) {
+    }
+
+    private record BranchUpperBound(Varnode subject, long maxConst) {
+    }
+
+    private static BranchUpperBound extractUpperBoundForSinkPath(CompareInfo cmp,
+                                                                 PcodeOpAST cbranch,
+                                                                 Address sinkCallsite) {
+        if (cmp == null || cmp.compareOp == null || cbranch == null || sinkCallsite == null) {
+            return null;
+        }
+        Varnode left = unwrapSimple(cmp.x);
+        Varnode right = unwrapSimple(cmp.y);
+        if (left == null || right == null || left.isConstant() == right.isConstant()) {
+            return null;
+        }
+        int opc = cmp.compareOp.getOpcode();
+        boolean strict = opc == PcodeOp.INT_LESS || opc == PcodeOp.INT_SLESS;
+        boolean compareMustBeTrue = compareMustBeTrueForSink(cmp, cbranch, sinkCallsite);
+        if (!left.isConstant() && right.isConstant() && compareMustBeTrue) {
+            long max = right.getOffset() - (strict ? 1L : 0L);
+            return new BranchUpperBound(left, max);
+        }
+        if (left.isConstant() && !right.isConstant() && compareMustBeTrue) {
+            long max = left.getOffset() - (strict ? 1L : 0L);
+            return new BranchUpperBound(right, max);
+        }
+        if (left.isConstant() && !right.isConstant() && !compareMustBeTrue) {
+            long max = left.getOffset() - (strict ? 0L : 1L);
+            return new BranchUpperBound(right, max);
+        }
+        return null;
+    }
+
+    private static boolean compareMustBeTrueForSink(CompareInfo cmp, PcodeOpAST cbranch, Address sinkCallsite) {
+        long destOff = extractBranchDestOffset(cbranch);
+        if (cmp == null || cbranch == null || sinkCallsite == null || destOff == Long.MIN_VALUE) {
+            return false;
+        }
+        boolean sinkExecutesWhenCondTrue = destOff < sinkCallsite.getOffset();
+        return cmp.inverted ^ sinkExecutesWhenCondTrue;
+    }
+
+    private static CompareInfo extractSupportedCompareFromCondition(Varnode cond) {
+        Varnode cur = unwrapSimple(cond);
+        if (cur == null) {
+            return null;
+        }
+        PcodeOp def = cur.getDef();
+        if (!(def instanceof PcodeOpAST op)) {
+            return null;
+        }
+        int opc = op.getOpcode();
+        if (isSupportedBoundCompare(opc) && op.getNumInputs() >= 2) {
+            return new CompareInfo(op, op.getInput(0), op.getInput(1), false);
+        }
+        if (opc == PcodeOp.BOOL_NEGATE && op.getNumInputs() >= 1) {
+            CompareInfo inner = extractSupportedCompareFromCondition(op.getInput(0));
+            if (inner == null) {
+                return null;
+            }
+            return new CompareInfo(inner.compareOp, inner.x, inner.y, !inner.inverted);
+        }
+        if ((opc == PcodeOp.INT_EQUAL || opc == PcodeOp.INT_NOTEQUAL) && op.getNumInputs() >= 2) {
+            Varnode a = op.getInput(0);
+            Varnode b = op.getInput(1);
+            Varnode other = null;
+            if (isConstZero(a) && (b == null || !b.isConstant())) {
+                other = b;
+            } else if (isConstZero(b) && (a == null || !a.isConstant())) {
+                other = a;
+            }
+            if (other == null) {
+                return null;
+            }
+            CompareInfo inner = extractSupportedCompareFromCondition(other);
+            if (inner == null) {
+                return null;
+            }
+            boolean inverted = inner.inverted;
+            if (opc == PcodeOp.INT_EQUAL) {
+                inverted = !inverted;
+            }
+            return new CompareInfo(inner.compareOp, inner.x, inner.y, inverted);
+        }
+        return null;
+    }
+
+    private static boolean isSupportedBoundCompare(int opc) {
+        return opc == PcodeOp.INT_LESS || opc == PcodeOp.INT_LESSEQUAL ||
+                opc == PcodeOp.INT_SLESS || opc == PcodeOp.INT_SLESSEQUAL;
+    }
+
+    private static boolean isConstZero(Varnode vn) {
+        return vn != null && vn.isConstant() && vn.getOffset() == 0;
+    }
+
+    private static long extractBranchDestOffset(PcodeOpAST cbranch) {
+        if (cbranch == null || cbranch.getOpcode() != PcodeOp.CBRANCH || cbranch.getNumInputs() < 2) {
+            return Long.MIN_VALUE;
+        }
+        Varnode dest = cbranch.getInput(0);
+        return dest != null ? dest.getOffset() : Long.MIN_VALUE;
+    }
+
+    private static Varnode unwrapSimple(Varnode vn) {
+        int steps = 0;
+        Varnode cur = vn;
+        while (cur != null && steps++ < 12) {
+            PcodeOp def = cur.getDef();
+            if (def == null) {
+                return cur;
+            }
+            int opc = def.getOpcode();
+            if (opc == PcodeOp.COPY || opc == PcodeOp.CAST || opc == PcodeOp.INT_ZEXT ||
+                    opc == PcodeOp.INT_SEXT || opc == PcodeOp.SUBPIECE) {
+                cur = def.getNumInputs() > 0 ? def.getInput(def.getNumInputs() - 1) : null;
+                continue;
+            }
+            return cur;
+        }
+        return cur;
     }
 }

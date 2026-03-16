@@ -23,10 +23,12 @@ public final class HeapRegistryGuardAnalyzer {
 
     private final Program program;
     private final List<HeapRegistry> registries;
+    private final ControlFlowAnalyzer cfg;
 
     public HeapRegistryGuardAnalyzer(Program program, List<HeapRegistry> registries) {
         this.program = program;
         this.registries = registries != null ? List.copyOf(registries) : List.of();
+        this.cfg = program != null ? new ControlFlowAnalyzer(program) : null;
     }
 
     public List<GuardFacts> analyzeAll(List<FunctionRoleFacts> functionRoleFacts) {
@@ -62,6 +64,7 @@ public final class HeapRegistryGuardAnalyzer {
                 }
 
                 scanPcodeForGuards(hf, byReg);
+                scanBranchGuards(hf, byReg);
 
                 for (Acc a : byReg.values()) {
                     out.add(a.build());
@@ -84,6 +87,8 @@ public final class HeapRegistryGuardAnalyzer {
                 continue;
             }
 
+            seedRegistryIdxExprs(op, byReg);
+
             int opc = op.getOpcode();
             if (!isCompareOpcode(opc)) {
                 continue;
@@ -97,6 +102,47 @@ public final class HeapRegistryGuardAnalyzer {
 
             for (Acc acc : byReg.values()) {
                 acc.observeCompare(program, opc, a, b);
+            }
+        }
+    }
+
+    private void seedRegistryIdxExprs(PcodeOpAST op, Map<HeapRegistry, Acc> byReg) {
+        if (op == null || byReg == null || byReg.isEmpty()) {
+            return;
+        }
+        Varnode addr = null;
+        if (op.getOpcode() == PcodeOp.LOAD && op.getNumInputs() >= 2) {
+            addr = op.getInput(1);
+        } else if (op.getOpcode() == PcodeOp.STORE && op.getNumInputs() >= 2) {
+            addr = op.getInput(1);
+        }
+        if (addr == null) {
+            return;
+        }
+        for (Acc acc : byReg.values()) {
+            Varnode parsedIdx = Acc.LoadInfo.extractIdxExpr(program, acc.fn, addr, acc.reg);
+            if (parsedIdx != null) {
+                acc.addDerivedIdxExpr(parsedIdx);
+            }
+        }
+    }
+
+    private void scanBranchGuards(HighFunction hf, Map<HeapRegistry, Acc> byReg) {
+        if (cfg == null) {
+            return;
+        }
+        Iterator<PcodeOpAST> it = hf.getPcodeOps();
+        while (it != null && it.hasNext()) {
+            PcodeOpAST op = it.next();
+            if (op == null || op.getOpcode() != PcodeOp.CBRANCH || op.getNumInputs() < 2) {
+                continue;
+            }
+            CompareInfo cmp = extractSupportedCompareFromCondition(op.getInput(1));
+            if (cmp == null || cmp.compareOp == null) {
+                continue;
+            }
+            for (Acc acc : byReg.values()) {
+                acc.observeBranchCompare(cfg, op, cmp);
             }
         }
     }
@@ -123,13 +169,111 @@ public final class HeapRegistryGuardAnalyzer {
         return GuardFacts.GuardStrength.NONE;
     }
 
+    private record CompareInfo(PcodeOpAST compareOp, Varnode x, Varnode y, boolean inverted) {
+    }
+
+    private enum EffectiveRelation {
+        LT,
+        LE,
+        GT,
+        GE
+    }
+
+    private static CompareInfo extractSupportedCompareFromCondition(Varnode cond) {
+        Varnode cur = unwrapSimple(cond);
+        if (cur == null) {
+            return null;
+        }
+        PcodeOp def = cur.getDef();
+        if (!(def instanceof PcodeOpAST op)) {
+            return null;
+        }
+        int opc = op.getOpcode();
+        if (isSignedRel(opc) || isUnsignedRel(opc)) {
+            return op.getNumInputs() >= 2 ? new CompareInfo(op, op.getInput(0), op.getInput(1), false) : null;
+        }
+        if (opc == PcodeOp.BOOL_NEGATE && op.getNumInputs() >= 1) {
+            CompareInfo inner = extractSupportedCompareFromCondition(op.getInput(0));
+            if (inner == null) {
+                return null;
+            }
+            return new CompareInfo(inner.compareOp, inner.x, inner.y, !inner.inverted);
+        }
+        if ((opc == PcodeOp.INT_EQUAL || opc == PcodeOp.INT_NOTEQUAL) && op.getNumInputs() >= 2) {
+            Varnode a = op.getInput(0);
+            Varnode b = op.getInput(1);
+            Varnode other = null;
+            if (isConstZero(a) && (b == null || !b.isConstant())) {
+                other = b;
+            } else if (isConstZero(b) && (a == null || !a.isConstant())) {
+                other = a;
+            }
+            if (other == null) {
+                return null;
+            }
+            CompareInfo inner = extractSupportedCompareFromCondition(other);
+            if (inner == null) {
+                return null;
+            }
+            boolean inverted = inner.inverted;
+            if (opc == PcodeOp.INT_EQUAL) {
+                inverted = !inverted;
+            }
+            return new CompareInfo(inner.compareOp, inner.x, inner.y, inverted);
+        }
+        return null;
+    }
+
+    private static boolean compareMustBeTrueForSink(CompareInfo cmp, PcodeOpAST cbranch, Address sinkCallsite) {
+        long destOff = extractBranchDestOffset(cbranch);
+        if (cmp == null || cbranch == null || sinkCallsite == null || destOff == Long.MIN_VALUE) {
+            return false;
+        }
+        boolean sinkExecutesWhenCondTrue = destOff < sinkCallsite.getOffset();
+        return cmp.inverted ^ sinkExecutesWhenCondTrue;
+    }
+
+    private static long extractBranchDestOffset(PcodeOpAST cbranch) {
+        if (cbranch == null || cbranch.getOpcode() != PcodeOp.CBRANCH || cbranch.getNumInputs() < 2) {
+            return Long.MIN_VALUE;
+        }
+        Varnode dest = cbranch.getInput(0);
+        return dest != null ? dest.getOffset() : Long.MIN_VALUE;
+    }
+
+    private static boolean isConstZero(Varnode vn) {
+        return vn != null && vn.isConstant() && vn.getOffset() == 0;
+    }
+
+    private static Varnode unwrapSimple(Varnode vn) {
+        int steps = 0;
+        Varnode cur = vn;
+        while (cur != null && steps++ < 12) {
+            PcodeOp def = cur.getDef();
+            if (def == null) {
+                return cur;
+            }
+            int opc = def.getOpcode();
+            if (opc == PcodeOp.COPY || opc == PcodeOp.CAST || opc == PcodeOp.INT_ZEXT ||
+                    opc == PcodeOp.INT_SEXT || opc == PcodeOp.SUBPIECE) {
+                cur = def.getNumInputs() > 0 ? def.getInput(def.getNumInputs() - 1) : null;
+                continue;
+            }
+            return cur;
+        }
+        return cur;
+    }
+
     private static final class Acc {
         final Function fn;
         final HeapRegistry reg;
+        final Long entryCapacityHint;
 
         final List<Varnode> idxExprs = new ArrayList<>();
         final List<Varnode> ptrExprs = new ArrayList<>();
         final List<Varnode> sizeExprs = new ArrayList<>();
+        final List<Varnode> upperBoundExprs = new ArrayList<>();
+        final Set<Address> sinkCallsites = new LinkedHashSet<>();
 
         boolean sawSignedCmp;
         boolean sawUnsignedCmp;
@@ -147,11 +291,15 @@ public final class HeapRegistryGuardAnalyzer {
         Acc(Function fn, HeapRegistry reg) {
             this.fn = fn;
             this.reg = reg;
+            this.entryCapacityHint = registryCapacity(reg);
         }
 
         void addHit(FunctionRoleFacts.RoleHit h) {
             if (h.idxExpr() != null) {
                 idxExprs.add(h.idxExpr());
+            }
+            if (h.callsite() != null) {
+                sinkCallsites.add(h.callsite());
             }
             if (h instanceof FunctionRoleFacts.EditHit eh) {
                 if (eh.dstExpr != null) {
@@ -181,6 +329,12 @@ public final class HeapRegistryGuardAnalyzer {
             }
         }
 
+        void addDerivedIdxExpr(Varnode idxExpr) {
+            if (idxExpr != null) {
+                idxExprs.add(idxExpr);
+            }
+        }
+
         void observeCompare(Program program, int opc, Varnode a, Varnode b) {
             Varnode ua = VarnodeFlowUtil.unwrapTransparent(a, 2);
             Varnode ub = VarnodeFlowUtil.unwrapTransparent(b, 2);
@@ -195,7 +349,7 @@ public final class HeapRegistryGuardAnalyzer {
 
             // 2) idx bounds (constant only)
             if (isSignedRel(opc) || isUnsignedRel(opc)) {
-                observeIdxBounds(program, opc, ua, ub);
+                observeIdxBounds(opc, ua, ub);
             }
 
             // 3) ptr non-null guard (== 0 / != 0)
@@ -210,6 +364,70 @@ public final class HeapRegistryGuardAnalyzer {
 
             // 5) size / nbytes guards from explicit compares on size-like expressions
             observeSizeLikeCompare(opc, ua, ub);
+        }
+
+        void observeBranchCompare(ControlFlowAnalyzer cfg, PcodeOpAST cbranch, CompareInfo cmp) {
+            if (cfg == null || cbranch == null || cmp == null || cmp.compareOp == null || sinkCallsites.isEmpty()) {
+                return;
+            }
+            Address branchSite = cbranch.getSeqnum() != null ? cbranch.getSeqnum().getTarget() : null;
+            if (branchSite == null) {
+                return;
+            }
+            for (Address sinkCallsite : sinkCallsites) {
+                if (sinkCallsite == null || branchSite.getOffset() >= sinkCallsite.getOffset()) {
+                    continue;
+                }
+                if (!cfg.dominates(fn, branchSite, sinkCallsite)) {
+                    continue;
+                }
+                applyEffectiveIdxGuard(cmp, compareMustBeTrueForSink(cmp, cbranch, sinkCallsite));
+            }
+        }
+
+        private void observeIdxBounds(int opc, Varnode ua, Varnode ub) {
+            if (isIdxConstCompare(ua, ub) || isIdxConstCompare(ub, ua)) {
+                idxGuard = stronger(idxGuard, GuardFacts.GuardStrength.PARTIAL);
+            }
+
+            observeRawUpperBound(ua, ub, opc);
+            observeRawUpperBound(ub, ua, opc);
+
+        }
+
+        private void observeRawUpperBound(Varnode exprSide, Varnode constSide, int opc) {
+            if (constSide == null || !constSide.isConstant()) {
+                return;
+            }
+            Long idxDelta = deltaToAnyIdx(exprSide);
+            if (idxDelta == null) {
+                return;
+            }
+            long adjusted = constSide.getOffset() - idxDelta;
+            if (opc == PcodeOp.INT_LESS || opc == PcodeOp.INT_SLESS) {
+                adjusted -= 1L;
+            }
+            if (!shouldTreatAsUpperGuard(constSide, adjusted)) {
+                return;
+            }
+            recordUpperBound(exprSide, adjusted);
+        }
+
+        private boolean shouldTreatAsUpperGuard(Varnode constSide, long adjustedUpperBound) {
+            if (constSide == null || !constSide.isConstant()) {
+                return false;
+            }
+            if (adjustedUpperBound < 0) {
+                return false;
+            }
+            if (entryCapacityHint != null && adjustedUpperBound > entryCapacityHint + 1L) {
+                return false;
+            }
+            return !isZeroOrMinusOneOrOneConst(constSide) || adjustedUpperBound == 0L;
+        }
+
+        private boolean isIdxConstCompare(Varnode idxSide, Varnode constSide) {
+            return constSide != null && constSide.isConstant() && deltaToAnyIdx(idxSide) != null;
         }
 
         /**
@@ -240,51 +458,106 @@ public final class HeapRegistryGuardAnalyzer {
             return cur;
         }
 
-        private void observeIdxBounds(Program program, int opc, Varnode ua, Varnode ub) {
-            // Only LESS/LESSEQUAL semantics are available in P-Code:
-            //   input0 < input1  or input0 <= input1
-            if (isIdxConstCompare(ua, ub) || isIdxConstCompare(ub, ua)) {
-                idxGuard = stronger(idxGuard, GuardFacts.GuardStrength.PARTIAL);
-            }
-            // Record the greatest valid idx allowed by the compare:
-            //   idx(+k) < C   => idx <= C-k-1
-            //   idx(+k) <= C  => idx <= C-k
-            if (ub != null && ub.isConstant()) {
-                Long idxDelta = deltaToAnyIdx(ua);
-                if (idxDelta != null) {
-                    long adjusted = ub.getOffset() - idxDelta;
-                    if (opc == PcodeOp.INT_LESS || opc == PcodeOp.INT_SLESS) {
-                        adjusted -= 1L;
-                    }
-                    if (upperBoundConst == null || adjusted < upperBoundConst) {
-                        upperBoundConst = adjusted;
-                    }
-                }
-            }
-
-            // Implicit lower bound via unsigned compare: (unsigned)idx < C rejects all negative idx values.
-            // This is a common compiler pattern for `idx >= 0 && idx < C`.
-            if (isUnsignedRel(opc) && isExactIdxExpr(ua) && ub != null && ub.isConstant()) {
-                hasLowerBoundZero = true;
-            }
-
-            // Lower bound (conservative): detect boundary checks against 0 / -1 in either direction.
-            // We do not reason about branch direction; only record existence of a lower-bound gate.
-            if (isExactIdxExpr(ua) && isZeroOrMinusOneConst(ub)) {
-                hasLowerBoundZero = true;
-            }
-            if (isExactIdxExpr(ub) && isZeroOrMinusOneConst(ua)) {
-                hasLowerBoundZero = true;
-            }
-        }
-
-        private boolean isIdxConstCompare(Varnode idxSide, Varnode constSide) {
-            return constSide != null && constSide.isConstant() && deltaToAnyIdx(idxSide) != null;
-        }
-
         private boolean isExactIdxExpr(Varnode v) {
             Long delta = deltaToAnyIdx(v);
             return delta != null && delta == 0L;
+        }
+
+        private void applyEffectiveIdxGuard(CompareInfo cmp, boolean compareMustBeTrue) {
+            Varnode left = unwrapSimple(cmp.x);
+            Varnode right = unwrapSimple(cmp.y);
+            if (left == null || right == null || left.isConstant() == right.isConstant()) {
+                return;
+            }
+            Varnode expr = left.isConstant() ? right : left;
+            Varnode constant = left.isConstant() ? left : right;
+            EffectiveRelation rel = normalizeEffectiveRelation(cmp.compareOp.getOpcode(), left.isConstant(), compareMustBeTrue);
+            if (rel == null || constant == null || !constant.isConstant()) {
+                return;
+            }
+
+            idxGuard = stronger(idxGuard, GuardFacts.GuardStrength.PARTIAL);
+
+            if ((rel == EffectiveRelation.LT || rel == EffectiveRelation.LE) && deltaToAnyIdx(expr) != null) {
+                long adjusted = constant.getOffset() - deltaToAnyIdx(expr);
+                if (rel == EffectiveRelation.LT) {
+                    adjusted -= 1L;
+                }
+                if (shouldTreatAsUpperGuard(constant, adjusted)) {
+                    recordUpperBound(expr, adjusted);
+                }
+            }
+            if (impliesZeroBasedLowerBound(expr, rel, constant)) {
+                hasLowerBoundZero = true;
+            }
+
+            if (isExactIdxExpr(expr)) {
+                if ((isUnsignedRel(cmp.compareOp.getOpcode()) && (rel == EffectiveRelation.LT || rel == EffectiveRelation.LE)) ||
+                        ((rel == EffectiveRelation.GT || rel == EffectiveRelation.GE) && isZeroOrMinusOneConst(constant))) {
+                    hasLowerBoundZero = true;
+                }
+                if (rel == EffectiveRelation.GE && constant.getOffset() == 1L) {
+                    hasLowerBoundZero = true;
+                }
+            }
+        }
+
+        private void recordUpperBound(Varnode expr, long adjusted) {
+            if (expr != null) {
+                upperBoundExprs.add(unwrapSimple(expr));
+            }
+            if (upperBoundConst == null || adjusted > upperBoundConst) {
+                upperBoundConst = adjusted;
+            }
+        }
+
+        private boolean impliesZeroBasedLowerBound(Varnode expr, EffectiveRelation rel, Varnode constant) {
+            if (expr == null || rel == null || constant == null || !constant.isConstant()) {
+                return false;
+            }
+            Long delta = deltaToAnyIdx(expr);
+            if (delta == null || !matchesObservedUpperExpr(expr)) {
+                return false;
+            }
+            long c = constant.getOffset();
+            return switch (rel) {
+                case GT, GE -> delta == 1L && (c == 0L || c == 1L);
+                case LT -> delta == 1L && c == 1L;
+                default -> false;
+            };
+        }
+
+        private boolean matchesObservedUpperExpr(Varnode expr) {
+            if (expr == null || upperBoundExprs.isEmpty()) {
+                return false;
+            }
+            Varnode uExpr = unwrapSimple(expr);
+            for (Varnode upperExpr : upperBoundExprs) {
+                if (upperExpr == null) {
+                    continue;
+                }
+                if (HeapContractSupport.relates(uExpr, upperExpr)) {
+                    return true;
+                }
+                if (sameStorage(uExpr, upperExpr) || isAffineIdxFamily(uExpr, upperExpr)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private EffectiveRelation normalizeEffectiveRelation(int compareOpc, boolean constantOnLeft, boolean compareMustBeTrue) {
+            boolean strict = compareOpc == PcodeOp.INT_LESS || compareOpc == PcodeOp.INT_SLESS;
+            if (constantOnLeft) {
+                if (compareMustBeTrue) {
+                    return strict ? EffectiveRelation.GT : EffectiveRelation.GE;
+                }
+                return strict ? EffectiveRelation.LE : EffectiveRelation.LT;
+            }
+            if (compareMustBeTrue) {
+                return strict ? EffectiveRelation.LT : EffectiveRelation.LE;
+            }
+            return strict ? EffectiveRelation.GE : EffectiveRelation.GT;
         }
 
         private Long deltaToAnyIdx(Varnode v) {
@@ -311,12 +584,34 @@ public final class HeapRegistryGuardAnalyzer {
                 if (base == null) {
                     continue;
                 }
+                var hCandidate = candidate.getHigh();
+                var hBase = base.getHigh();
+                if (hCandidate != null && hBase != null && hCandidate.equals(hBase)) {
+                    return 0L;
+                }
                 if (sameStorage(candidate, base) || candidate.equals(base)) {
+                    return 0L;
+                }
+                Varnode uCandidate = VarnodeFlowUtil.unwrapTransparent(candidate, 4);
+                if (uCandidate == null) {
+                    uCandidate = candidate;
+                }
+                var huCandidate = uCandidate.getHigh();
+                var huBase = base.getHigh();
+                if (huCandidate != null && huBase != null && huCandidate.equals(huBase)) {
+                    return 0L;
+                }
+                if (VarnodeFlowUtil.flowsFrom(uCandidate, base, 6) ||
+                        VarnodeFlowUtil.flowsFrom(base, uCandidate, 6)) {
                     return 0L;
                 }
                 Long delta = HeapContractSupport.constantDelta(candidate, base);
                 if (delta != null) {
                     return delta;
+                }
+                Long reverseDelta = HeapContractSupport.constantDelta(base, candidate);
+                if (reverseDelta != null) {
+                    return -reverseDelta;
                 }
             }
             return null;
@@ -503,6 +798,9 @@ public final class HeapRegistryGuardAnalyzer {
             if (a.getAddress() == null || b.getAddress() == null) {
                 return false;
             }
+            if (a.getAddress().getAddressSpace().isRegisterSpace() || b.getAddress().getAddressSpace().isRegisterSpace()) {
+                return false;
+            }
             if (a.getAddress().getAddressSpace().isStackSpace() && b.getAddress().getAddressSpace().isStackSpace()) {
                 return a.getAddress().getOffset() == b.getAddress().getOffset();
             }
@@ -529,6 +827,10 @@ public final class HeapRegistryGuardAnalyzer {
             }
             long mask = (1L << (sz * 8)) - 1L;
             return off == mask;
+        }
+
+        private static boolean isZeroOrMinusOneOrOneConst(Varnode v) {
+            return isZeroOrMinusOneConst(v) || (v != null && v.isConstant() && v.getOffset() == 1L);
         }
 
         private boolean isNbytesExpr(Varnode v) {
@@ -585,6 +887,18 @@ public final class HeapRegistryGuardAnalyzer {
             return false;
         }
 
+        private static Long registryCapacity(HeapRegistry reg) {
+            if (reg == null || reg.metadata == null) {
+                return null;
+            }
+            Object raw = reg.metadata.get(HeapRegistry.META_ENTRY_CAPACITY_HINT);
+            if (raw instanceof Number n) {
+                long v = n.longValue();
+                return v > 0 ? v : null;
+            }
+            return null;
+        }
+
         GuardFacts build() {
             GuardFacts.IdxSignedness s;
             if (sawSignedCmp && sawUnsignedCmp) {
@@ -632,13 +946,20 @@ public final class HeapRegistryGuardAnalyzer {
         private static final class LoadInfo {
             @SuppressWarnings("unused")
             final long offsetWithinEntry;
+            final Varnode idxExpr;
 
-            private LoadInfo(long offsetWithinEntry) {
+            private LoadInfo(long offsetWithinEntry, Varnode idxExpr) {
                 this.offsetWithinEntry = offsetWithinEntry;
+                this.idxExpr = idxExpr;
             }
 
             static LoadInfo from(Program program, Function fn, Varnode v, HeapRegistry reg) {
                 return from(program, fn, v, reg, 0);
+            }
+
+            static Varnode extractIdxExpr(Program program, Function fn, Varnode addr, HeapRegistry reg) {
+                ParsedAccess pa = ParsedAccess.parse(program, fn, addr, reg);
+                return pa != null ? pa.idxExpr : null;
             }
 
             /**
@@ -707,15 +1028,17 @@ public final class HeapRegistryGuardAnalyzer {
                 if (pa == null) {
                     return null;
                 }
-                return new LoadInfo(pa.offsetWithinEntry);
+                return new LoadInfo(pa.offsetWithinEntry, pa.idxExpr);
             }
 
             private static final class ParsedAccess {
                 @SuppressWarnings("unused")
                 final long offsetWithinEntry;
+                final Varnode idxExpr;
 
-                private ParsedAccess(long offsetWithinEntry) {
+                private ParsedAccess(long offsetWithinEntry, Varnode idxExpr) {
                     this.offsetWithinEntry = offsetWithinEntry;
+                    this.idxExpr = idxExpr;
                 }
 
                 static ParsedAccess parse(Program program, Function fn, Varnode addrVn, HeapRegistry reg) {
@@ -745,7 +1068,7 @@ public final class HeapRegistryGuardAnalyzer {
                     }
 
                     long off = Math.floorMod(la.offset, reg.entryStride);
-                    return new ParsedAccess(off);
+                    return new ParsedAccess(off, la.idxExpr);
                 }
 
                 private static final class LocalParsedAddress {
