@@ -607,6 +607,17 @@ tasks.register('runAllHeapHolesHarness', JavaExec) {
     mainClass = 'org.awdp.helper.harness.AllHeapHolesHarness'
 }
 
+tasks.register('runPwnHeapRegressionHarness', JavaExec) {
+    group = 'verification'
+    description = 'Run PwnHeapRegressionHarness against the external pwn sample used for heap regression'
+    classpath = sourceSets.main.runtimeClasspath + configurations.ghidraLibs
+    mainClass = 'org.awdp.helper.harness.PwnHeapRegressionHarness'
+    def sample = System.getProperty('awdp.harness.pwnHeapSample') ?: System.getenv('AWDP_PWN_HEAP_SAMPLE')
+    if (sample) {
+        args sample
+    }
+}
+
 // Extra start scripts for the GUI entry point, so the release zip can be run without Gradle.
 tasks.register('guiStartScripts', CreateStartScripts) {
     group = 'application'

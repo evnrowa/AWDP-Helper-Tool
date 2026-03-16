@@ -350,7 +350,7 @@ public final class HeapRegistryRoleAnalyzer {
 					continue;
 				}
 				storesParsedRegistry++;
-				IndexOrigin idxOrigin = analyzeIdxOrigin(fn, hf, acc.idxExpr, 2, idxInput, paramUserControlUtil);
+				IndexOrigin idxOrigin = analyzeIdxOrigin(fn, hf, acc.idxExpr, 4, idxInput, paramUserControlUtil);
 				IndexTransform idxTransform = VarnodeFlowUtil.analyzeIndexTransform(acc.idxExpr, 2);
 				EvidenceQuality eq = EvidenceQuality.strong();
 				InputTaintResult sizeInput = idxInput != null ? idxInput.trace(sizeExpr, 2) : null;
@@ -387,7 +387,7 @@ public final class HeapRegistryRoleAnalyzer {
 						debugExplainDerefMiss(fn, cs, wa.dst, registries);
 					}
 					if (m != null) {
-						IndexOrigin idxOrigin = analyzeIdxOrigin(fn, hf, m.idxExpr, 2, idxInput, paramUserControlUtil);
+						IndexOrigin idxOrigin = analyzeIdxOrigin(fn, hf, m.idxExpr, 4, idxInput, paramUserControlUtil);
 						IndexTransform idxTransform = VarnodeFlowUtil.analyzeIndexTransform(m.idxExpr, 2);
 						InputTaintResult lenInput = idxInput != null ? idxInput.trace(wa.len, 2) : null;
 						boolean lenUser = lenInput != null && lenInput.userControlled;
@@ -414,7 +414,7 @@ public final class HeapRegistryRoleAnalyzer {
 						m = matchPointeeFieldDeref(fn, src);
 					}
 					if (m != null) {
-						IndexOrigin idxOrigin = analyzeIdxOrigin(fn, hf, m.idxExpr, 2, idxInput, paramUserControlUtil);
+						IndexOrigin idxOrigin = analyzeIdxOrigin(fn, hf, m.idxExpr, 4, idxInput, paramUserControlUtil);
 						IndexTransform idxTransform = VarnodeFlowUtil.analyzeIndexTransform(m.idxExpr, 2);
 						Varnode len = OutputArgs.length(cs);
 						out.add(new FunctionRoleFacts.ShowHit(m.registry, m.idxExpr, idxOrigin, idxTransform, cs.controlFlow, m.quality,
@@ -429,7 +429,7 @@ public final class HeapRegistryRoleAnalyzer {
 				if (p != null) {
 					DerefMatch m = DerefMatch.match(program, fn, p, registries, 2, 2);
 					if (m != null) {
-						IndexOrigin idxOrigin = analyzeIdxOrigin(fn, hf, m.idxExpr, 2, idxInput, paramUserControlUtil);
+						IndexOrigin idxOrigin = analyzeIdxOrigin(fn, hf, m.idxExpr, 4, idxInput, paramUserControlUtil);
 						IndexTransform idxTransform = VarnodeFlowUtil.analyzeIndexTransform(m.idxExpr, 2);
 						out.add(new FunctionRoleFacts.DeleteHit(m.registry, m.idxExpr, idxOrigin, idxTransform, cs.controlFlow, m.quality, p, cs.callsite));
 					}
@@ -633,6 +633,7 @@ public final class HeapRegistryRoleAnalyzer {
 		private final PointerSliceAnalyzer sliceAnalyzer;
 		private final StackLayout layout;
 		private final Set<Long> taintedStackObjectStarts = new HashSet<>();
+		private final Set<Long> taintedScalarStackOffsets = new HashSet<>();
 		private final InputWrapperResolver wrapperResolver;
 		private final boolean dbgNonReg;
 
@@ -658,6 +659,7 @@ public final class HeapRegistryRoleAnalyzer {
 					continue;
 				}
 				String callee = resolveCallName(program, op);
+				ScanfFormatParserBridge.Analysis scanfAnalysis = analyzeScalarScanf(op, callee);
 				List<Integer> bufArgs = null;
 				if (callee != null && InputSourceUtil.isInputSourceCallName(callee)) {
 					bufArgs = InputSourceUtil.inputBufferArgIndices(op, callee);
@@ -676,12 +678,15 @@ public final class HeapRegistryRoleAnalyzer {
 						continue;
 					}
 					Varnode buf = op.getInput(idx);
-					StorageLocation loc = sliceAnalyzer.resolveStorage(buf, op);
+					StorageLocation loc = resolveInputStorage(op, buf);
 					if (loc != null && loc.getKind() == StorageLocation.Kind.STACK) {
 						long off = loc.getStackOffSigned();
 						StackObject local = layout.resolveLocalByStart(off);
 						if (local != null) {
 							taintedStackObjectStarts.add(local.stackOffset);
+						}
+						if (scanfAnalysis != null && scanfAnalysis.kind == ScanfFormatParserBridge.Kind.SCALAR_SINGLE) {
+							taintedScalarStackOffsets.add(off);
 						}
 					}
 				}
@@ -715,6 +720,9 @@ public final class HeapRegistryRoleAnalyzer {
 				}
 				if (local != null && taintedStackObjectStarts.contains(local.stackOffset)) {
 					return InputTaintResult.hit("input_mem");
+				}
+				if (taintedScalarStackOffsets.contains(directLoc.getStackOffSigned())) {
+					return InputTaintResult.hit("input_scalar_mem");
 				}
 			}
 			PcodeOp def = cur.getDef();
@@ -754,6 +762,9 @@ public final class HeapRegistryRoleAnalyzer {
 					if (local != null && taintedStackObjectStarts.contains(local.stackOffset)) {
 						return InputTaintResult.hit("input_mem");
 					}
+					if (taintedScalarStackOffsets.contains(loc.getStackOffSigned())) {
+						return InputTaintResult.hit("input_scalar_mem");
+					}
 				}
 			}
 
@@ -781,6 +792,28 @@ public final class HeapRegistryRoleAnalyzer {
 				}
 				default:
 					return InputTaintResult.none();
+			}
+		}
+
+		private StorageLocation resolveInputStorage(PcodeOpAST op, Varnode arg) {
+			if (arg == null) {
+				return null;
+			}
+			StorageLocation loc = sliceAnalyzer.resolveStorage(arg, op);
+			if (loc != null && loc.getKind() == StorageLocation.Kind.STACK) {
+				return loc;
+			}
+			return sliceAnalyzer.identifyLocationFromAddress(arg, op);
+		}
+
+		private ScanfFormatParserBridge.Analysis analyzeScalarScanf(PcodeOpAST op, String callee) {
+			if (op == null || callee == null || !InputSourceUtil.isScanfFamilyCallName(callee) || op.getNumInputs() < 2) {
+				return null;
+			}
+			try {
+				return ScanfFormatParserBridge.analyzeConstFormat(program, op.getInput(1));
+			} catch (Exception ignored) {
+				return null;
 			}
 		}
 	}

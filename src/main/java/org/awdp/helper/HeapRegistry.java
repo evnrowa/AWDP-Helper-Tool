@@ -55,6 +55,8 @@ public final class HeapRegistry {
     public static final String META_LOCAL_REG_OFFSET = "local_reg_offset";
     public static final String META_DESCRIPTOR_PTR_OFFSET_HINT = "descriptor_ptr_offset_hint";
     public static final String META_DESCRIPTOR_SIZE_OFFSET_HINT = "descriptor_size_offset_hint";
+    public static final String META_ENTRY_CAPACITY_HINT = "entry_capacity_hint";
+    public static final String META_ENTRY_BYTES_HINT = "entry_bytes_hint";
 
     private HeapRegistry(String baseName, Address baseAddress, BaseKind baseKind,
                         long entryStride, EntryKind entryKind,

@@ -2,6 +2,7 @@ package org.awdp.helper;
 import org.awdp.helper.analysis.heap.PointeeLayoutGuess;
 import org.awdp.helper.analysis.heap.GrowableInputFact;
 import org.awdp.helper.model.Finding;
+import org.awdp.helper.model.ResultModel;
 import org.awdp.helper.runtime.debug.DebugGate;
 
 import ghidra.program.model.listing.Program;
@@ -36,6 +37,8 @@ public final class AnalysisContext {
     private List<NonRegistryWriteHit> heapNonRegistryWriteHits;
     @SuppressWarnings("unused")
     private List<GrowableInputFact> heapGrowableInputFacts;
+    @SuppressWarnings("unused")
+    private List<ResultModel.ReadCheck> readChecks;
 
     // Heap guard/layout facts (analysis-only, not serialized)
     @SuppressWarnings("unused")
@@ -118,6 +121,13 @@ public final class AnalysisContext {
     }
 
     /**
+     * Legacy read-checks are attached for heap-side bound reuse only.
+     */
+    public void attachReadChecks(List<ResultModel.ReadCheck> checks) {
+        this.readChecks = immutableList(checks);
+    }
+
+    /**
      * NOTE:
      * Heap guard facts are analysis-only.
      * They must NOT affect legacy detectors, reports, or smoke harness outputs.
@@ -192,6 +202,10 @@ public final class AnalysisContext {
      */
     public List<GrowableInputFact> getHeapGrowableInputFacts() {
         return heapGrowableInputFacts != null ? heapGrowableInputFacts : List.of();
+    }
+
+    public List<ResultModel.ReadCheck> getReadChecks() {
+        return readChecks != null ? readChecks : List.of();
     }
 
     /**

@@ -3,9 +3,13 @@ package org.awdp.helper;
 import ghidra.app.decompiler.DecompInterface;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressSpace;
+import ghidra.program.model.data.Array;
+import ghidra.program.model.listing.Data;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.FunctionManager;
+import ghidra.program.model.listing.Listing;
 import ghidra.program.model.listing.Program;
+import ghidra.program.model.mem.MemoryBlock;
 import ghidra.program.model.pcode.HighFunction;
 import ghidra.program.model.pcode.HighParam;
 import ghidra.program.model.pcode.HighVariable;
@@ -13,6 +17,7 @@ import ghidra.program.model.pcode.PcodeOp;
 import ghidra.program.model.pcode.PcodeOpAST;
 import ghidra.program.model.pcode.Varnode;
 import ghidra.program.model.symbol.Symbol;
+import ghidra.program.model.symbol.SymbolIterator;
 import ghidra.program.model.symbol.SymbolTable;
 import ghidra.util.task.TaskMonitor;
 import org.awdp.helper.types.ApiKind;
@@ -435,6 +440,7 @@ public final class HeapRegistryDetector {
         } else {
             reg = HeapRegistry.staticGlobalArray(hit.baseName, hit.key.base, hit.stride, entryKind);
         }
+        reg = applyStaticCapacityHints(reg, hit.stride);
         return applyDescriptorHints(reg, shape);
     }
 
@@ -469,6 +475,180 @@ public final class HeapRegistryDetector {
             out = out.withMetadata(HeapRegistry.META_DESCRIPTOR_SIZE_OFFSET_HINT, shape.nonAllocOffset);
         }
         return out;
+    }
+
+    private HeapRegistry applyStaticCapacityHints(HeapRegistry reg, long stride) {
+        if (reg == null || reg.baseKind != HeapRegistry.BaseKind.STATIC_GLOBAL || reg.baseAddress == null || stride <= 0) {
+            return reg;
+        }
+        Long totalBytes = inferStaticGlobalSize(reg.baseAddress, stride);
+        if (totalBytes == null || totalBytes <= 0) {
+            return reg;
+        }
+        HeapRegistry out = reg.withMetadata(HeapRegistry.META_ENTRY_BYTES_HINT, totalBytes);
+        if (totalBytes % stride == 0) {
+            long capacity = totalBytes / stride;
+            if (capacity > 0) {
+                out = out.withMetadata(HeapRegistry.META_ENTRY_CAPACITY_HINT, capacity);
+            }
+        }
+        return out;
+    }
+
+    private Long inferStaticGlobalSize(Address base, long stride) {
+        if (program == null || base == null) {
+            return null;
+        }
+        try {
+            Listing listing = program.getListing();
+            if (listing == null) {
+                return null;
+            }
+            Data data = listing.getDefinedDataAt(base);
+            if (data == null) {
+                data = listing.getDataAt(base);
+            }
+            if (data == null) {
+                data = listing.getDataContaining(base);
+                if (data != null && !base.equals(data.getAddress())) {
+                    data = null;
+                }
+            }
+            if (data == null) {
+                return inferSizeFromNextPrimarySymbol(base, stride);
+            }
+            int len = data.getLength();
+            if (isLikelyWholeRegistryObject(data) && len > stride) {
+                return (long) len;
+            }
+            Long repeatedScalarSpan = inferRepeatedScalarArraySize(base, data, stride);
+            if (repeatedScalarSpan != null && repeatedScalarSpan > 0) {
+                return repeatedScalarSpan;
+            }
+            Long symbolBound = inferSizeFromNextPrimarySymbol(base, stride);
+            return symbolBound != null && symbolBound > 0 ? symbolBound : null;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private boolean isLikelyWholeRegistryObject(Data data) {
+        if (data == null) {
+            return false;
+        }
+        try {
+            if (data.getNumComponents() > 1) {
+                return true;
+            }
+        } catch (Exception ignored) {
+            // Fall back to datatype-based checks below.
+        }
+        try {
+            return data.getDataType() instanceof Array;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private Long inferRepeatedScalarArraySize(Address base, Data first, long stride) {
+        if (program == null || base == null || first == null || stride <= 0) {
+            return null;
+        }
+        try {
+            int elemLen = first.getLength();
+            if (elemLen <= 0 || elemLen != stride) {
+                return null;
+            }
+            MemoryBlock block = program.getMemory() != null ? program.getMemory().getBlock(base) : null;
+            if (block == null || block.getEnd() == null) {
+                return null;
+            }
+            Listing listing = program.getListing();
+            long baseOff = base.getOffset();
+            long endOff = block.getEnd().getOffset();
+            Long symbolBound = inferSizeFromNextPrimarySymbol(base, stride);
+            if (symbolBound != null && symbolBound > 0) {
+                endOff = Math.min(endOff, baseOff + symbolBound - stride);
+            }
+            long total = stride;
+            for (long off = baseOff + stride; off <= endOff; off += stride) {
+                Address cur = base.getAddressSpace().getAddress(off);
+                if (cur == null) {
+                    break;
+                }
+                Data curData = listing != null ? listing.getDefinedDataAt(cur) : null;
+                if (!sameScalarElementShape(first, curData)) {
+                    break;
+                }
+                total += stride;
+            }
+            return total > stride ? total : null;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static boolean sameScalarElementShape(Data first, Data candidate) {
+        if (first == null || candidate == null || first.getLength() != candidate.getLength()) {
+            return false;
+        }
+        try {
+            if (first.getDataType() != null && candidate.getDataType() != null &&
+                    first.getDataType().isEquivalent(candidate.getDataType())) {
+                return true;
+            }
+        } catch (Exception ignored) {
+            // Fall back to mnemonic comparison below.
+        }
+        try {
+            return String.valueOf(first.getMnemonicString()).equals(String.valueOf(candidate.getMnemonicString()));
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private Long inferSizeFromNextPrimarySymbol(Address base, long stride) {
+        if (program == null || base == null || stride <= 0) {
+            return null;
+        }
+        try {
+            MemoryBlock baseBlock = program.getMemory() != null ? program.getMemory().getBlock(base) : null;
+            SymbolTable st = program.getSymbolTable();
+            if (st == null) {
+                return null;
+            }
+            SymbolIterator it = st.getPrimarySymbolIterator(base, true);
+            if (it == null) {
+                return null;
+            }
+            boolean skippedBase = false;
+            while (it.hasNext()) {
+                Symbol s = it.next();
+                if (s == null || s.getAddress() == null) {
+                    continue;
+                }
+                Address a = s.getAddress();
+                if (!skippedBase && a.equals(base)) {
+                    skippedBase = true;
+                    continue;
+                }
+                MemoryBlock symbolBlock = program.getMemory() != null ? program.getMemory().getBlock(a) : null;
+                if (baseBlock != null && symbolBlock != null && !baseBlock.equals(symbolBlock)) {
+                    continue;
+                }
+                if (a.getAddressSpace() != null && base.getAddressSpace() != null &&
+                        !a.getAddressSpace().equals(base.getAddressSpace())) {
+                    continue;
+                }
+                long delta = a.getOffset() - base.getOffset();
+                if (delta > stride && delta % stride == 0) {
+                    return delta;
+                }
+            }
+        } catch (Exception ignored) {
+            return null;
+        }
+        return null;
     }
 
     /**

@@ -2,11 +2,16 @@ package org.awdp.helper.analysis.heap;
 
 import org.awdp.helper.FunctionUtils;
 import org.awdp.helper.FunctionRoleFacts;
+import org.awdp.helper.CallsiteClassifier;
 import org.awdp.helper.HeapRegistry;
 import org.awdp.helper.HeapPtrArraySidecarAnalyzer;
+import org.awdp.helper.InputBufFact;
+import org.awdp.helper.InputBufFactIndex;
 import org.awdp.helper.LayoutGuess;
+import org.awdp.helper.MemoryRegionResolver;
 import org.awdp.helper.PointerSliceAnalyzer;
 import org.awdp.helper.SrcTerminatorAnalyzer;
+import org.awdp.helper.StorageLocation;
 import org.awdp.helper.analysis.CallSite;
 import org.awdp.helper.evidence.EvidenceQuality;
 import org.awdp.helper.types.NullWriteKind;
@@ -18,6 +23,9 @@ import ghidra.program.model.pcode.HighFunction;
 import ghidra.program.model.pcode.PcodeOp;
 import ghidra.program.model.pcode.PcodeOpAST;
 import ghidra.program.model.pcode.Varnode;
+import ghidra.program.model.symbol.RefType;
+import ghidra.program.model.symbol.Reference;
+import ghidra.program.model.symbol.Symbol;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -37,12 +45,20 @@ public final class HeapContractBuilder {
     private final Program program;
     private final PointeeFieldAccessResolver pointeeResolver;
     private final SrcTerminatorAnalyzer srcTerminatorAnalyzer;
+    private final PointerSliceAnalyzer pointerSliceAnalyzer;
+    private final InputBufFactIndex inputBufFactIndex;
     private final Map<Function, HighFunction> highFunctionCache = new HashMap<>();
 
     public HeapContractBuilder(Program program) {
+        this(program, null);
+    }
+
+    public HeapContractBuilder(Program program, InputBufFactIndex inputBufFactIndex) {
         this.program = program;
+        this.pointerSliceAnalyzer = program != null ? new PointerSliceAnalyzer(program) : null;
         this.pointeeResolver = program != null ? new PointeeFieldAccessResolver(program) : null;
-        this.srcTerminatorAnalyzer = program != null ? new SrcTerminatorAnalyzer(program, new PointerSliceAnalyzer(program)) : null;
+        this.srcTerminatorAnalyzer = program != null ? new SrcTerminatorAnalyzer(program, pointerSliceAnalyzer) : null;
+        this.inputBufFactIndex = inputBufFactIndex;
     }
 
     private static final class AllocSite {
@@ -598,11 +614,14 @@ public final class HeapContractBuilder {
         return HeapContractSupport.relates(a, b);
     }
 
-    private static HeapWriteContract buildWriteContract(HeapSinkKey key, FunctionRoleFacts.EditHit eh) {
+    private HeapWriteContract buildWriteContract(HeapSinkKey key, FunctionRoleFacts.EditHit eh) {
         Varnode lenExpr = eh != null ? eh.lenExpr : null;
         boolean lenConst = lenExpr != null && lenExpr.isConstant();
         Long min = HeapContractSupport.minValue(lenExpr);
         Long max = HeapContractSupport.maxValue(lenExpr);
+        if (max == null) {
+            max = inferInputBoundMax(lenExpr, 8, new HashSet<>());
+        }
         NullWriteKind nullWriteKind = eh != null ? eh.nullWriteKind : NullWriteKind.NONE;
         Long effectiveMin = HeapContractSupport.applyNullWriteDelta(min, nullWriteKind);
         Long effectiveMax = HeapContractSupport.applyNullWriteDelta(max, nullWriteKind);
@@ -683,6 +702,200 @@ public final class HeapContractBuilder {
 
     private static boolean isStringConsumer(org.awdp.helper.CanonicalApi api) {
         return api == org.awdp.helper.CanonicalApi.PUTS || api == org.awdp.helper.CanonicalApi.PRINTF;
+    }
+
+    private Long inferInputBoundMax(Varnode expr, int depth, Set<Varnode> seen) {
+        if (expr == null || depth < 0 || !seen.add(expr)) {
+            return null;
+        }
+        Long direct = HeapContractSupport.maxValue(expr);
+        if (direct != null) {
+            return direct;
+        }
+        PcodeOp def = expr.getDef();
+        if (def == null) {
+            return null;
+        }
+        return switch (def.getOpcode()) {
+            case PcodeOp.COPY, PcodeOp.CAST, PcodeOp.INT_ZEXT, PcodeOp.INT_SEXT, PcodeOp.SUBPIECE, PcodeOp.INDIRECT ->
+                    inferInputBoundMax(def.getInput(0), depth - 1, seen);
+            case PcodeOp.MULTIEQUAL -> inferPhiBound(expr, def, depth - 1, seen);
+            case PcodeOp.CALL, PcodeOp.CALLIND -> inferBoundFromCall(def, depth - 1, seen);
+            default -> null;
+        };
+    }
+
+    private Long inferPhiBound(Varnode phiOut, PcodeOp def, int depth, Set<Varnode> seen) {
+        if (def == null || def.getNumInputs() <= 0 || depth < 0) {
+            return null;
+        }
+        Long best = null;
+        Long clampConst = null;
+        boolean sawUnknown = false;
+        boolean skippedSelfArm = false;
+        for (int i = 0; i < def.getNumInputs(); i++) {
+            Varnode in = def.getInput(i);
+            if (isPhiSelfArm(phiOut, in)) {
+                skippedSelfArm = true;
+                continue;
+            }
+            Long bound = inferInputBoundMax(in, depth, new HashSet<>(seen));
+            if (bound == null) {
+                sawUnknown = true;
+            } else {
+                best = best == null ? bound : Math.max(best, bound);
+            }
+            if (in != null && in.isConstant()) {
+                clampConst = clampConst == null ? in.getOffset() : Math.max(clampConst, in.getOffset());
+            }
+        }
+        if (best != null && skippedSelfArm) {
+            return clampConst != null ? Math.max(best, clampConst) : best;
+        }
+        if (!sawUnknown) {
+            return best;
+        }
+        return best;
+    }
+
+    private static boolean isPhiSelfArm(Varnode phiOut, Varnode in) {
+        if (phiOut == null || in == null || phiOut.getSize() != in.getSize()) {
+            return false;
+        }
+        if (phiOut.equals(in)) {
+            return true;
+        }
+        Address outAddr = phiOut.getAddress();
+        Address inAddr = in.getAddress();
+        if (outAddr == null || inAddr == null) {
+            return false;
+        }
+        if (outAddr.equals(inAddr)) {
+            return outAddr.getAddressSpace().isStackSpace() || outAddr.getAddressSpace().isMemorySpace();
+        }
+        if (outAddr.getAddressSpace().isStackSpace() && inAddr.getAddressSpace().isStackSpace()) {
+            return outAddr.getOffset() == inAddr.getOffset();
+        }
+        return false;
+    }
+
+    private Long inferBoundFromCall(PcodeOp def, int depth, Set<Varnode> seen) {
+        if (program == null || def == null || def.getNumInputs() < 1 || depth < 0) {
+            return null;
+        }
+        String rawName = resolveRawCalleeName(def);
+        org.awdp.helper.CanonicalApi api = CallsiteClassifier.canonicalize(rawName);
+        Long bufferBound = switch (api) {
+            case READ, RECV -> inferReadBoundFromBufferArg(def, 2);
+            default -> null;
+        };
+        if (bufferBound != null) {
+            return bufferBound;
+        }
+        int sizeArgIndex = switch (api) {
+            case READ, RECV -> 3;
+            default -> -1;
+        };
+        if (sizeArgIndex < 0 || def.getNumInputs() <= sizeArgIndex) {
+            return null;
+        }
+        return inferInputBoundMax(def.getInput(sizeArgIndex), depth - 1, seen);
+    }
+
+    private Long inferReadBoundFromBufferArg(PcodeOp callOp, int argIndex) {
+        if (program == null || inputBufFactIndex == null || pointerSliceAnalyzer == null ||
+                callOp == null || callOp.getNumInputs() <= argIndex) {
+            return null;
+        }
+        Address callsite = callOp.getSeqnum() != null ? callOp.getSeqnum().getTarget() : null;
+        Function fn = callsite != null ? program.getFunctionManager().getFunctionContaining(callsite) : null;
+        if (fn == null) {
+            return null;
+        }
+        StorageLocation loc = pointerSliceAnalyzer.resolveStorage(callOp.getInput(argIndex), callOp);
+        if (loc == null || loc.getKind() != StorageLocation.Kind.STACK) {
+            return null;
+        }
+        InputBufFact fact = inputBufFactIndex.lookupByOffset(fn, loc.getStackOffSigned()).orElse(null);
+        if (fact != null && fact.maxLenBound != null) {
+            return fact.maxLenBound;
+        }
+        if (!(callOp instanceof PcodeOpAST ast)) {
+            return null;
+        }
+        HighFunction hf = highFunctionCache.computeIfAbsent(fn, FunctionUtils::getHighFunction);
+        if (hf == null) {
+            return null;
+        }
+        MemoryRegionResolver.StackLocalRegionResolver resolver =
+                new MemoryRegionResolver.StackLocalRegionResolver(program, pointerSliceAnalyzer);
+        MemoryRegionResolver.ResolvedRegion region = resolver.resolveDst(fn, hf, ast, callOp.getInput(argIndex));
+        if (region == null || region.objectSize <= 0) {
+            return null;
+        }
+        long remaining = region.remainingBytesFromWriteStart();
+        return remaining > 0 ? remaining : null;
+    }
+
+    private String resolveRawCalleeName(PcodeOp callOp) {
+        if (program == null || callOp == null || callOp.getNumInputs() < 1) {
+            return null;
+        }
+        Varnode targetVn = callOp.getInput(0);
+        Address target = targetVn != null ? targetVn.getAddress() : null;
+        String byTarget = resolveNameByTargetAddress(target);
+        if (byTarget != null) {
+            return byTarget;
+        }
+        Address callsite = callOp.getSeqnum() != null ? callOp.getSeqnum().getTarget() : null;
+        if (callsite == null) {
+            return null;
+        }
+        Reference[] refs = program.getReferenceManager() != null ? program.getReferenceManager().getReferencesFrom(callsite) : null;
+        if (refs == null) {
+            return null;
+        }
+        for (Reference ref : refs) {
+            if (ref == null) {
+                continue;
+            }
+            RefType type = ref.getReferenceType();
+            if (type == null || !type.isCall()) {
+                continue;
+            }
+            String byRef = resolveNameByTargetAddress(ref.getToAddress());
+            if (byRef != null) {
+                return byRef;
+            }
+        }
+        return null;
+    }
+
+    private String resolveNameByTargetAddress(Address target) {
+        if (program == null || target == null) {
+            return null;
+        }
+        Function callee = program.getFunctionManager().getFunctionAt(target);
+        if (callee == null) {
+            callee = program.getFunctionManager().getFunctionContaining(target);
+        }
+        if (callee != null) {
+            return callee.getName();
+        }
+        Symbol primary = program.getSymbolTable() != null ? program.getSymbolTable().getPrimarySymbol(target) : null;
+        if (primary != null && primary.getName() != null && !primary.getName().isBlank()) {
+            return primary.getName();
+        }
+        Symbol[] symbols = program.getSymbolTable() != null ? program.getSymbolTable().getSymbols(target) : null;
+        if (symbols == null) {
+            return null;
+        }
+        for (Symbol symbol : symbols) {
+            if (symbol != null && symbol.getName() != null && !symbol.getName().isBlank()) {
+                return symbol.getName();
+            }
+        }
+        return null;
     }
 
     private static PcodeOpAST findCallOp(HighFunction hf, Address callsite) {

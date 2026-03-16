@@ -20,6 +20,7 @@ import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -48,10 +49,6 @@ public final class HeapFindingsAnalyzer {
                                    Map<HeapSinkKey, List<HeapGuardContract>> sinkGuardContracts,
                                    Map<HeapSinkKey, HeapProofResult> writeProofs,
                                    Map<HeapSinkKey, HeapProofResult> readProofs) {
-        if (registries == null || registries.isEmpty()) {
-            return List.of();
-        }
-
         if (danglingSlotEvidence == null) {
             danglingSlotEvidence = Map.of();
         }
@@ -72,6 +69,11 @@ public final class HeapFindingsAnalyzer {
         Map<HeapRegistry, LayoutGuess> layoutByRegistry = indexLayout(layoutGuesses);
         Map<HeapRegistry, Map<Function, GuardFacts>> guardByRegistryFn = indexGuards(guardFacts);
         Map<HeapRegistry, Map<Function, FnRoleSummary>> roleByRegistryFn = indexRoles(functionRoleFacts);
+        List<HeapRegistry> effectiveRegistries = mergeRegistries(registries, roleByRegistryFn, guardByRegistryFn,
+                layoutByRegistry, closureByRegistry, danglingSlotEvidence);
+        if (effectiveRegistries.isEmpty()) {
+            return List.of();
+        }
 
         List<Finding> findings = new ArrayList<>();
 
@@ -198,7 +200,7 @@ public final class HeapFindingsAnalyzer {
         Map<HeapRegistry, Boolean> hasHighOrMed = new HashMap<>();
         Map<HeapRegistry, Boolean> hasIdxHighOrMed = new HashMap<>();
 
-        for (HeapRegistry registry : registries) {
+        for (HeapRegistry registry : effectiveRegistries) {
             if (registry == null) {
                 continue;
             }
@@ -226,7 +228,8 @@ public final class HeapFindingsAnalyzer {
                 // but not a proven lower-bound (i.e., not FULL). If there are no observed
                 // bounds at all (NONE), we can't distinguish "missing lower bound" from
                 // "no bound observed" with sufficient precision.
-                boolean hasUpperBoundEvidence = gf.idxUpperBoundConst != null || gf.idxGuard == GuardFacts.GuardStrength.PARTIAL;
+                boolean hasUpperBoundEvidence = (gf.idxUpperBoundConst != null && gf.idxUpperBoundConst > 1)
+                        || gf.idxGuard == GuardFacts.GuardStrength.PARTIAL;
                 // If we have an explicit risky transform (e.g., narrowing cast), prefer the transform finding.
                 boolean userControlledIdx = rsForIdx != null && rsForIdx.hasUserControlledIdx;
                 if (signed && hasUpperBoundEvidence && !fullIdxGuard && !hasRiskyTransformHere && userControlledIdx) {
@@ -242,6 +245,29 @@ public final class HeapFindingsAnalyzer {
                             Severity.HIGH,
                             summary,
                             buildExplanation(fn, registry, rolesByFn.get(fn), evidence, impact),
+                            bestQuality(gf.evidenceQuality, closure != null ? closure.confidence : null),
+                            callsite));
+                    mark(hasHighOrMed, registry, true);
+                    mark(hasIdxHighOrMed, registry, true);
+                }
+
+                Long registryCapacity = registryCapacity(registry);
+                if (registryCapacity != null && registryCapacity > 0 &&
+                        gf.idxUpperBoundConst != null && gf.idxUpperBoundConst >= registryCapacity &&
+                        gf.idxGuard != GuardFacts.GuardStrength.FULL &&
+                        rsForIdx != null && rsForIdx.roles.contains(FunctionRoleFacts.Role.ALLOC)) {
+                    String summary = "索引上界存在 off-by-one，允许落到 registry 尾后槽位";
+                    String evidence = String.format(Locale.ROOT,
+                            "idxGuard=%s idxUpperBound=%s registryCapacity=%d",
+                            gf.idxGuard,
+                            gf.idxUpperBoundConst,
+                            registryCapacity);
+                    String impact = "可能把分配结果或用户对象写到 registry 后方的相邻全局数据。";
+                    findings.add(new Finding(registry, fn,
+                            FindingType.IDX_UPPER_BOUND_OFF_BY_ONE,
+                            Severity.HIGH,
+                            summary,
+                            buildExplanation(fn, registry, rsForIdx, evidence, impact),
                             bestQuality(gf.evidenceQuality, closure != null ? closure.confidence : null),
                             callsite));
                     mark(hasHighOrMed, registry, true);
@@ -280,11 +306,20 @@ public final class HeapFindingsAnalyzer {
                 for (Map.Entry<Function, GuardFacts> e : guardsByFn.entrySet()) {
                     GuardFacts gf = e.getValue();
                     Function fn = e.getKey();
+                    FnRoleSummary rs = rolesByFn.get(fn);
                     if (gf == null || fn == null) {
                         continue;
                     }
                     Address callsite = callsiteForFn(rolesByFn, fn);
                     if (gf.idxGuard == GuardFacts.GuardStrength.FULL) {
+                        continue;
+                    }
+                    if (rs == null || !rs.hasUserControlledIdx) {
+                        continue;
+                    }
+                    boolean hasUpperBoundEvidence = (gf.idxUpperBoundConst != null && gf.idxUpperBoundConst > 1)
+                            || gf.idxGuard == GuardFacts.GuardStrength.PARTIAL;
+                    if (!hasUpperBoundEvidence) {
                         continue;
                     }
                     String summary = "同一 registry 的索引 guard 在不同函数中不一致";
@@ -296,7 +331,7 @@ public final class HeapFindingsAnalyzer {
                             FindingType.IDX_GUARD_INCONSISTENT,
                             Severity.MED,
                             summary,
-                            buildExplanation(fn, registry, rolesByFn.get(fn), evidence, impact),
+                            buildExplanation(fn, registry, rs, evidence, impact),
                             bestQuality(gf.evidenceQuality, closure != null ? closure.confidence : null),
                             callsite));
                     mark(hasHighOrMed, registry, true);
@@ -502,6 +537,9 @@ public final class HeapFindingsAnalyzer {
                     }
                     for (FunctionRoleFacts.EditHit eh : rs.editHits) {
                         if (eh == null) {
+                            continue;
+                        }
+                        if (isWrapperOnlyEditHit(eh) && hasConcreteEditSinkElsewhere(rolesByFn, fn)) {
                             continue;
                         }
                         if (rs.roles.contains(FunctionRoleFacts.Role.ALLOC) && isLenCoupledToAllocSize(rs)
@@ -832,6 +870,22 @@ public final class HeapFindingsAnalyzer {
             }
         }
 
+        findings.removeIf(f -> f != null
+                && f.severity == Severity.INFO
+                && (f.type == FindingType.IMPLICIT_GUARD_ONLY || f.type == FindingType.CONTEXT_DEPENDENT_GUARD)
+                && findings.stream().anyMatch(other -> other != null
+                && Objects.equals(other.registry, f.registry)
+                && (other.severity == Severity.HIGH || other.severity == Severity.MED)));
+
+        findings.removeIf(f -> f != null
+                && f.type == FindingType.IDX_GUARD_INCONSISTENT
+                && findings.stream().anyMatch(other -> other != null
+                && other != f
+                && Objects.equals(other.registry, f.registry)
+                && Objects.equals(other.fn, f.fn)
+                && other.type != FindingType.IDX_GUARD_INCONSISTENT
+                && (other.severity == Severity.HIGH || other.severity == Severity.MED)));
+
         // Make output stable-ish for debug: registry name, then fn, then type.
         findings.sort(Comparator
                 .comparing((Finding f) -> f.registry != null ? String.valueOf(f.registry.baseName) : "")
@@ -839,6 +893,34 @@ public final class HeapFindingsAnalyzer {
                 .thenComparing(f -> f.type != null ? f.type.name() : ""));
 
         return List.copyOf(findings);
+    }
+
+    private static List<HeapRegistry> mergeRegistries(List<HeapRegistry> registries,
+                                                      Map<HeapRegistry, Map<Function, FnRoleSummary>> roleByRegistryFn,
+                                                      Map<HeapRegistry, Map<Function, GuardFacts>> guardByRegistryFn,
+                                                      Map<HeapRegistry, LayoutGuess> layoutByRegistry,
+                                                      Map<HeapRegistry, SemanticClosureResult> closureByRegistry,
+                                                      Map<HeapRegistry, HeapDanglingSlotEvidence.Summary> danglingSlotEvidence) {
+        Set<HeapRegistry> merged = new LinkedHashSet<>();
+        if (registries != null) {
+            merged.addAll(registries);
+        }
+        if (roleByRegistryFn != null) {
+            merged.addAll(roleByRegistryFn.keySet());
+        }
+        if (guardByRegistryFn != null) {
+            merged.addAll(guardByRegistryFn.keySet());
+        }
+        if (layoutByRegistry != null) {
+            merged.addAll(layoutByRegistry.keySet());
+        }
+        if (closureByRegistry != null) {
+            merged.addAll(closureByRegistry.keySet());
+        }
+        if (danglingSlotEvidence != null) {
+            merged.addAll(danglingSlotEvidence.keySet());
+        }
+        return new ArrayList<>(merged);
     }
 
     private static final class FnRoleSummary {
@@ -970,6 +1052,29 @@ public final class HeapFindingsAnalyzer {
         return false;
     }
 
+    private static boolean isWrapperOnlyEditHit(FunctionRoleFacts.EditHit eh) {
+        return eh != null && eh.derefLevel <= 1 && eh.lenExpr == null;
+    }
+
+    private static boolean hasConcreteEditSinkElsewhere(Map<Function, FnRoleSummary> rolesByFn, Function currentFn) {
+        if (rolesByFn == null || rolesByFn.isEmpty()) {
+            return false;
+        }
+        for (Map.Entry<Function, FnRoleSummary> entry : rolesByFn.entrySet()) {
+            Function fn = entry.getKey();
+            FnRoleSummary rs = entry.getValue();
+            if (fn == null || rs == null || fn.equals(currentFn) || rs.editHits == null) {
+                continue;
+            }
+            for (FunctionRoleFacts.EditHit candidate : rs.editHits) {
+                if (candidate != null && (candidate.derefLevel >= 2 || candidate.lenExpr != null)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private static boolean isTransparentDerived(Varnode expr, Varnode base) {
         return isTransparentDerived(expr, base, 6, new HashSet<>());
     }
@@ -1022,6 +1127,18 @@ public final class HeapFindingsAnalyzer {
 
     private static boolean isShowLenCoupledToSidecarSize(HeapRegistry registry, Function fn) {
         return isLenCoupledToSidecarSize(registry, fn, HeapPtrArraySidecarAnalyzer.META_LEN_COUPLED_SHOW_FNS);
+    }
+
+    private static Long registryCapacity(HeapRegistry registry) {
+        if (registry == null || registry.metadata == null) {
+            return null;
+        }
+        Object raw = registry.metadata.get(HeapRegistry.META_ENTRY_CAPACITY_HINT);
+        if (raw instanceof Number n) {
+            long v = n.longValue();
+            return v > 0 ? v : null;
+        }
+        return null;
     }
 
     private static boolean isLenCoupledToSidecarSize(HeapRegistry registry,

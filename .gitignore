@@ -16,3 +16,4 @@ testfile/*
 testfile/heap_obn_smoke/*
 !testfile/heap_obn_smoke/obn_growable_getc
 !testfile/heap_obn_smoke/obn_growable_getc.c
+eval_results/

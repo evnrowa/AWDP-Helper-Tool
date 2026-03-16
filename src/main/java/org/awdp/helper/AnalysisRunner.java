@@ -130,6 +130,7 @@ public class AnalysisRunner {
             }
             progress(progressListener, 70, "Analyzing vulnerability semantics");
             ResultModel model = semanticsStage.analyze(callsites, ctx);
+            ctx.attachReadChecks(model.getReadChecks());
             if (DEBUG_INVARIANT) {
                 ResultModel semanticsBefore = ResultModelShallowCopy.of(model);
                 ResultModel semanticsAfter = ResultModelShallowCopy.of(model);

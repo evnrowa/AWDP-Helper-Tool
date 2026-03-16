@@ -5,6 +5,7 @@ package org.awdp.helper.types;
  */
 public enum FindingType {
     IDX_NEGATIVE_BYPASS,
+    IDX_UPPER_BOUND_OFF_BY_ONE,
     IDX_OVERFLOW_OR_TRUNCATION,
     IDX_GUARD_INCONSISTENT,
 

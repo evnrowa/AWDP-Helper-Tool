@@ -32,6 +32,13 @@ public final class GuardFacts {
 
     public final IdxSignedness idxSignedness;
     public final GuardStrength idxGuard;
+    /**
+     * Greatest valid index implied by the observed upper-bound compare.
+     *
+     * <p>Examples:
+     * - {@code idx < C}   => {@code C - 1}
+     * - {@code idx <= C}  => {@code C}
+     */
     public final Long idxUpperBoundConst;
 
     public final GuardStrength ptrNonNullGuard;

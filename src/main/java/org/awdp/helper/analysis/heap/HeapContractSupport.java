@@ -15,17 +15,156 @@ public final class HeapContractSupport {
     }
 
     public static Long minValue(Varnode vn) {
-        if (vn == null || !vn.isConstant()) {
-            return null;
-        }
-        return vn.getOffset();
+        return minValue(vn, 8, new HashSet<>());
     }
 
     public static Long maxValue(Varnode vn) {
-        if (vn == null || !vn.isConstant()) {
+        return maxValue(vn, 8, new HashSet<>());
+    }
+
+    private static Long minValue(Varnode vn, int depth, Set<Varnode> seen) {
+        if (vn == null || depth < 0 || !seen.add(vn)) {
             return null;
         }
-        return vn.getOffset();
+        if (vn.isConstant()) {
+            return vn.getOffset();
+        }
+        PcodeOp def = vn.getDef();
+        if (def == null) {
+            return null;
+        }
+        return switch (def.getOpcode()) {
+            case PcodeOp.COPY, PcodeOp.CAST, PcodeOp.INT_ZEXT, PcodeOp.INT_SEXT, PcodeOp.SUBPIECE, PcodeOp.INDIRECT ->
+                    minValue(def.getInput(0), depth - 1, seen);
+            case PcodeOp.INT_AND -> 0L;
+            case PcodeOp.MULTIEQUAL -> aggregatePhiBound(def, true, depth - 1);
+            case PcodeOp.INT_ADD, PcodeOp.INT_SUB -> arithmeticMin(def, depth - 1, seen);
+            default -> null;
+        };
+    }
+
+    private static Long maxValue(Varnode vn, int depth, Set<Varnode> seen) {
+        if (vn == null || depth < 0 || !seen.add(vn)) {
+            return null;
+        }
+        if (vn.isConstant()) {
+            return vn.getOffset();
+        }
+        PcodeOp def = vn.getDef();
+        if (def == null) {
+            return null;
+        }
+        return switch (def.getOpcode()) {
+            case PcodeOp.COPY, PcodeOp.CAST, PcodeOp.INT_ZEXT, PcodeOp.INT_SEXT, PcodeOp.SUBPIECE, PcodeOp.INDIRECT ->
+                    maxValue(def.getInput(0), depth - 1, seen);
+            case PcodeOp.INT_AND -> maskUpperBound(def);
+            case PcodeOp.MULTIEQUAL -> aggregatePhiBound(def, false, depth - 1);
+            case PcodeOp.INT_ADD, PcodeOp.INT_SUB -> arithmeticMax(def, depth - 1, seen);
+            default -> null;
+        };
+    }
+
+    private static Long aggregatePhiBound(PcodeOp def, boolean wantMin, int depth) {
+        if (def == null || def.getNumInputs() <= 0 || depth < 0) {
+            return null;
+        }
+        Long agg = null;
+        Long constArm = null;
+        boolean sawUnknown = false;
+        for (int i = 0; i < def.getNumInputs(); i++) {
+            Varnode in = def.getInput(i);
+            Long bound = wantMin
+                    ? minValue(in, depth, new HashSet<>())
+                    : maxValue(in, depth, new HashSet<>());
+            if (bound == null) {
+                sawUnknown = true;
+                continue;
+            }
+            agg = agg == null ? bound : (wantMin ? Math.min(agg, bound) : Math.max(agg, bound));
+            Long constValue = constantValue(in, depth, new HashSet<>());
+            if (constValue != null) {
+                constArm = constArm == null ? constValue : (wantMin ? Math.min(constArm, constValue) : Math.max(constArm, constValue));
+            }
+        }
+        if (!sawUnknown) {
+            return agg;
+        }
+        return null;
+    }
+
+    private static Long arithmeticMin(PcodeOp def, int depth, Set<Varnode> seen) {
+        if (def == null || def.getNumInputs() < 2) {
+            return null;
+        }
+        Varnode left = def.getInput(0);
+        Varnode right = def.getInput(1);
+        if (def.getOpcode() == PcodeOp.INT_ADD) {
+            Long inner = minValue(left, depth, seen);
+            Long c = constantValue(right, depth, new HashSet<>());
+            if (inner != null && c != null) {
+                return inner + c;
+            }
+            inner = minValue(right, depth, seen);
+            c = constantValue(left, depth, new HashSet<>());
+            return inner != null && c != null ? inner + c : null;
+        }
+        Long inner = minValue(left, depth, seen);
+        Long c = constantValue(right, depth, new HashSet<>());
+        return inner != null && c != null ? inner - c : null;
+    }
+
+    private static Long arithmeticMax(PcodeOp def, int depth, Set<Varnode> seen) {
+        if (def == null || def.getNumInputs() < 2) {
+            return null;
+        }
+        Varnode left = def.getInput(0);
+        Varnode right = def.getInput(1);
+        if (def.getOpcode() == PcodeOp.INT_ADD) {
+            Long inner = maxValue(left, depth, seen);
+            Long c = constantValue(right, depth, new HashSet<>());
+            if (inner != null && c != null) {
+                return inner + c;
+            }
+            inner = maxValue(right, depth, seen);
+            c = constantValue(left, depth, new HashSet<>());
+            return inner != null && c != null ? inner + c : null;
+        }
+        Long inner = maxValue(left, depth, seen);
+        Long c = constantValue(right, depth, new HashSet<>());
+        return inner != null && c != null ? inner - c : null;
+    }
+
+    private static Long maskUpperBound(PcodeOp def) {
+        if (def == null || def.getNumInputs() < 2) {
+            return null;
+        }
+        Varnode a = def.getInput(0);
+        Varnode b = def.getInput(1);
+        if (a != null && a.isConstant()) {
+            return a.getOffset();
+        }
+        if (b != null && b.isConstant()) {
+            return b.getOffset();
+        }
+        return null;
+    }
+
+    private static Long constantValue(Varnode vn, int depth, Set<Varnode> seen) {
+        if (vn == null || depth < 0 || !seen.add(vn)) {
+            return null;
+        }
+        if (vn.isConstant()) {
+            return vn.getOffset();
+        }
+        PcodeOp def = vn.getDef();
+        if (def == null || def.getNumInputs() == 0) {
+            return null;
+        }
+        return switch (def.getOpcode()) {
+            case PcodeOp.COPY, PcodeOp.CAST, PcodeOp.INT_ZEXT, PcodeOp.INT_SEXT, PcodeOp.SUBPIECE ->
+                    constantValue(def.getInput(0), depth - 1, seen);
+            default -> null;
+        };
     }
 
     public static Long applyNullWriteDelta(Long explicitLen, NullWriteKind kind) {

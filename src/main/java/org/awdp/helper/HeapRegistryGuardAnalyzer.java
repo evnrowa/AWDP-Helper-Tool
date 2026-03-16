@@ -1,5 +1,6 @@
 package org.awdp.helper;
 import org.awdp.helper.evidence.*;
+import org.awdp.helper.analysis.heap.HeapContractSupport;
 
 import ghidra.app.decompiler.DecompInterface;
 import ghidra.program.model.address.Address;
@@ -242,43 +243,83 @@ public final class HeapRegistryGuardAnalyzer {
         private void observeIdxBounds(Program program, int opc, Varnode ua, Varnode ub) {
             // Only LESS/LESSEQUAL semantics are available in P-Code:
             //   input0 < input1  or input0 <= input1
-            // Upper bound: idx < C or idx <= C
-            if (relatesToAnyIdx(ua) && ub != null && ub.isConstant()) {
-                long c = ub.getOffset();
-                if (upperBoundConst == null || c < upperBoundConst) {
-                    upperBoundConst = c;
-                }
+            if (isIdxConstCompare(ua, ub) || isIdxConstCompare(ub, ua)) {
+                idxGuard = stronger(idxGuard, GuardFacts.GuardStrength.PARTIAL);
             }
-
-            // A common compiler pattern for `if (idx > C) ...` is `C < idx`.
-            // We do not reason about branch direction, but the presence of a relational
-            // compare against a constant is still meaningful bound evidence.
-            if (ua != null && ua.isConstant() && relatesToAnyIdx(ub)) {
-                long c = ua.getOffset();
-                if (upperBoundConst == null || c < upperBoundConst) {
-                    upperBoundConst = c;
+            // Record the greatest valid idx allowed by the compare:
+            //   idx(+k) < C   => idx <= C-k-1
+            //   idx(+k) <= C  => idx <= C-k
+            if (ub != null && ub.isConstant()) {
+                Long idxDelta = deltaToAnyIdx(ua);
+                if (idxDelta != null) {
+                    long adjusted = ub.getOffset() - idxDelta;
+                    if (opc == PcodeOp.INT_LESS || opc == PcodeOp.INT_SLESS) {
+                        adjusted -= 1L;
+                    }
+                    if (upperBoundConst == null || adjusted < upperBoundConst) {
+                        upperBoundConst = adjusted;
+                    }
                 }
             }
 
             // Implicit lower bound via unsigned compare: (unsigned)idx < C rejects all negative idx values.
             // This is a common compiler pattern for `idx >= 0 && idx < C`.
-            if (isUnsignedRel(opc) && relatesToAnyIdx(ua) && ub != null && ub.isConstant()) {
+            if (isUnsignedRel(opc) && isExactIdxExpr(ua) && ub != null && ub.isConstant()) {
                 hasLowerBoundZero = true;
             }
 
             // Lower bound (conservative): detect boundary checks against 0 / -1 in either direction.
             // We do not reason about branch direction; only record existence of a lower-bound gate.
-            if (relatesToAnyIdx(ua) && isZeroOrMinusOneConst(ub)) {
+            if (isExactIdxExpr(ua) && isZeroOrMinusOneConst(ub)) {
                 hasLowerBoundZero = true;
             }
-            if (relatesToAnyIdx(ub) && isZeroOrMinusOneConst(ua)) {
+            if (isExactIdxExpr(ub) && isZeroOrMinusOneConst(ua)) {
                 hasLowerBoundZero = true;
             }
+        }
 
-            // Implicit lower bound via unsigned compare still applies.
-            if (isUnsignedRel(opc) && relatesToAnyIdx(ua) && ub != null && ub.isConstant()) {
-                hasLowerBoundZero = true;
+        private boolean isIdxConstCompare(Varnode idxSide, Varnode constSide) {
+            return constSide != null && constSide.isConstant() && deltaToAnyIdx(idxSide) != null;
+        }
+
+        private boolean isExactIdxExpr(Varnode v) {
+            Long delta = deltaToAnyIdx(v);
+            return delta != null && delta == 0L;
+        }
+
+        private Long deltaToAnyIdx(Varnode v) {
+            if (v == null) {
+                return null;
             }
+            Long delta = deltaToAnyIdx(v, false);
+            if (delta != null) {
+                return delta;
+            }
+            Varnode relaxed = unwrapForGuard(v, 4);
+            return relaxed != v ? deltaToAnyIdx(relaxed, true) : null;
+        }
+
+        private Long deltaToAnyIdx(Varnode candidate, boolean relaxed) {
+            if (candidate == null) {
+                return null;
+            }
+            for (Varnode idx : idxExprs) {
+                if (idx == null) {
+                    continue;
+                }
+                Varnode base = relaxed ? unwrapForGuard(idx, 4) : VarnodeFlowUtil.unwrapTransparent(idx, 3);
+                if (base == null) {
+                    continue;
+                }
+                if (sameStorage(candidate, base) || candidate.equals(base)) {
+                    return 0L;
+                }
+                Long delta = HeapContractSupport.constantDelta(candidate, base);
+                if (delta != null) {
+                    return delta;
+                }
+            }
+            return null;
         }
 
         private void observeRegistryFieldCompare(Program program, int opc, Varnode ua, Varnode ub) {
@@ -393,6 +434,9 @@ public final class HeapRegistryGuardAnalyzer {
                 if (hv != null && hidx != null && hv.equals(hidx)) {
                     return true;
                 }
+                if (sameStorage(uv, uidx) || isAffineIdxFamily(uv, uidx)) {
+                    return true;
+                }
                 if (VarnodeFlowUtil.flowsFrom(uv, uidx, 4) || VarnodeFlowUtil.flowsFrom(uidx, uv, 4)) {
                     return true;
                 }
@@ -405,11 +449,26 @@ public final class HeapRegistryGuardAnalyzer {
                 if (rhv != null && rhi != null && rhv.equals(rhi)) {
                     return true;
                 }
+                if (sameStorage(ruv, rui) || isAffineIdxFamily(ruv, rui)) {
+                    return true;
+                }
                 if (VarnodeFlowUtil.flowsFrom(ruv, rui, 4) || VarnodeFlowUtil.flowsFrom(rui, ruv, 4)) {
                     return true;
                 }
             }
             return false;
+        }
+
+        private boolean isAffineIdxFamily(Varnode a, Varnode b) {
+            if (a == null || b == null) {
+                return false;
+            }
+            Long ab = HeapContractSupport.constantDelta(a, b);
+            if (ab != null) {
+                return true;
+            }
+            Long ba = HeapContractSupport.constantDelta(b, a);
+            return ba != null;
         }
 
         private boolean relatesToAnySize(Varnode v) {
